@@ -1290,8 +1290,10 @@ class Libgit2RepositoryImpl implements Libgit2Repository {
 
 		if (analysis & GIT_MERGE_ANALYSIS_FASTFORWARD) {
 			await freeVoid(this.Module, "git_annotated_commit_free", theirsAnnotated);
+			const before = await this.resolveRef(oursFullRef);
 			await this.writeRef(oursFullRef, theirsOid, { force: true });
-			await this.checkout(oursFullRef, { force: true });
+			if (before === null) await this.checkout(oursFullRef, { force: true });
+			else await this.checkoutChanged(oursFullRef, before, theirsOid);
 			return { kind: "fastforward", oid: theirsOid };
 		}
 
@@ -1505,8 +1507,38 @@ class Libgit2RepositoryImpl implements Libgit2Repository {
 		const mergeOid = readOidHex(this.Module, outOid);
 		Module_free(this.Module, outOid);
 
-		await this.checkout(oursFullRef, { force: true });
+		await this.checkoutChanged(oursFullRef, headOidHex, mergeOid);
 		return { kind: "merged", oid: mergeOid };
+	}
+
+	/**
+	 * Moves the working tree and index from commit `from` to commit `to`,
+	 * touching only paths that differ between them, then points HEAD at
+	 * `ref`. Unlike a forced checkout of the whole tree, this leaves alone a
+	 * tracked file that is modified locally but never committed (the plugin's
+	 * ignore rules leave it out) when the incoming commits don't change it.
+	 * See `halyard_checkout_changed`.
+	 */
+	private async checkoutChanged(ref: string, from: string, to: string): Promise<void> {
+		const fromPtr = writeOidHex(this.Module, from);
+		const toPtr = writeOidHex(this.Module, to);
+		let rc: number;
+		try {
+			rc = await ccallAsync(this.Module, "halyard_checkout_changed", "number", ["number", "number", "number"], [
+				this.repo,
+				fromPtr,
+				toPtr,
+			]);
+		} finally {
+			Module_free(this.Module, fromPtr);
+			Module_free(this.Module, toPtr);
+		}
+		throwIfError(this.Module, rc, `checkout_changed(${ref})`);
+		rc = await ccallAsync(this.Module, "git_repository_set_head", "number", ["number", "string"], [
+			this.repo,
+			ref,
+		]);
+		throwIfError(this.Module, rc, `checkout/set_head(${ref})`);
 	}
 
 	async checkout(ref: string, opts?: { force?: boolean }): Promise<void> {

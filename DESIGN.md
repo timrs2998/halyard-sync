@@ -152,6 +152,11 @@ pure-JS reimplementation:
   `discardUnsyncedEdits`, which only the explicit "discard local changes" paths do.
   A case-only rename on a case-insensitive filesystem compares against the old
   name's record.
+- **Incoming changes touch only what changed:** a fast-forward or merge checks out
+  only the paths that differ between the old and new commit
+  (`halyard_checkout_changed`). A tracked file the plugin never commits, such as
+  `.obsidian/workspace.json` under the default ignores, keeps its local edits unless
+  the incoming commits change it, in which case the incoming version wins.
 - **Flush order:** objects, then the working tree (deletions before writes), then
   `.git/index`, then refs and HEAD. A flush that fails part-way (an I/O error)
   leaves HEAD where it was, so the files already written look like local edits

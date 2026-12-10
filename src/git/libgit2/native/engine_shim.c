@@ -729,6 +729,65 @@ int halyard_merge_commits_opts(
 }
 
 /* ---------------------------------------------------------------------------
+ * merge(): check out only what changed between two commits
+ * ---------------------------------------------------------------------------
+ *
+ * After a fast-forward or merge the working tree must move from `from` to
+ * `to`. A forced checkout of the whole tree also rewrites every tracked file
+ * that is modified locally but never committed (files the plugin's own
+ * ignore rules leave out, such as `.obsidian/workspace.json`), throwing those
+ * edits away even when the incoming commits never touched them. Limiting the
+ * forced checkout to the paths that differ between the two trees keeps them.
+ * Paths are matched literally (`GIT_CHECKOUT_DISABLE_PATHSPEC_MATCH`), and an
+ * empty diff checks out nothing, because an empty path list would mean "all
+ * paths" to libgit2.
+ */
+EMSCRIPTEN_KEEPALIVE
+int halyard_checkout_changed(git_repository *repo, const git_oid *from, const git_oid *to) {
+	git_commit *from_commit = NULL, *to_commit = NULL;
+	git_tree *from_tree = NULL, *to_tree = NULL;
+	git_diff *diff = NULL;
+	char **paths = NULL;
+	int rc;
+
+	if ((rc = git_commit_lookup(&from_commit, repo, from)) < 0) goto done;
+	if ((rc = git_commit_lookup(&to_commit, repo, to)) < 0) goto done;
+	if ((rc = git_commit_tree(&from_tree, from_commit)) < 0) goto done;
+	if ((rc = git_commit_tree(&to_tree, to_commit)) < 0) goto done;
+	if ((rc = git_diff_tree_to_tree(&diff, repo, from_tree, to_tree, NULL)) < 0) goto done;
+
+	size_t deltas = git_diff_num_deltas(diff);
+	if (deltas == 0) goto done;
+	paths = (char **)malloc(sizeof(char *) * deltas * 2);
+	if (paths == NULL) {
+		rc = -1;
+		goto done;
+	}
+	size_t count = 0;
+	for (size_t i = 0; i < deltas; i++) {
+		const git_diff_delta *d = git_diff_get_delta(diff, i);
+		paths[count++] = (char *)d->old_file.path;
+		if (strcmp(d->old_file.path, d->new_file.path) != 0) paths[count++] = (char *)d->new_file.path;
+	}
+
+	git_checkout_options opts;
+	if ((rc = git_checkout_options_init(&opts, GIT_CHECKOUT_OPTIONS_VERSION)) < 0) goto done;
+	opts.checkout_strategy = GIT_CHECKOUT_FORCE | GIT_CHECKOUT_DISABLE_PATHSPEC_MATCH;
+	opts.paths.strings = paths;
+	opts.paths.count = count;
+	rc = git_checkout_tree(repo, (const git_object *)to_commit, &opts);
+
+done:
+	free(paths);
+	git_diff_free(diff);
+	git_tree_free(from_tree);
+	git_tree_free(to_tree);
+	git_commit_free(from_commit);
+	git_commit_free(to_commit);
+	return rc;
+}
+
+/* ---------------------------------------------------------------------------
  * merge(): collect conflicting paths out of an in-memory `git_index` built by
  * `git_merge_commits` (see engine.ts's `merge()` header comment for why this
  * phase deliberately calls `git_merge_commits` — a pure, no-disk-writes,

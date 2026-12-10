@@ -921,6 +921,74 @@ function readIndexStats(buf: Uint8Array): Map<string, { size: number; mtimeMs: n
 	return out;
 }
 
+describe.skipIf(factory === null)("GitEngine keeps local edits to tracked files it never commits", { timeout: 30_000 }, () => {
+	const IGNORED = [".obsidian/workspace.json"];
+
+	async function setup() {
+		const remote = await setupSharedRemote("note.md");
+		mkdirSync(join(remote.seedDir, ".obsidian"), { recursive: true });
+		pushRemoteChange(remote.seedDir, remote.bareDir, ".obsidian/workspace.json", "{\"v\":0}\n", "track layout");
+		const adapter = new MockAdapter();
+		const engine = await makeEngine(adapter, makeRealRequestUrl());
+		await engine.clone({ url: remote.server.url });
+		await adapter.write(".obsidian/workspace.json", "{\"v\":2}\n");
+		return { ...remote, adapter, engine };
+	}
+
+	it("keeps them across a fast-forward that doesn't touch them", async () => {
+		const { server, seedDir, bareDir, adapter, engine } = await setup();
+		try {
+			expect(await engine.stageAndCommit("sync", IGNORED)).toBeNull();
+			pushRemoteChange(seedDir, bareDir, "note.md", "remote\n", "remote");
+			await engine.fetch("main");
+
+			expect((await engine.mergeUpstream("main")).kind).toBe("fastforward");
+			expect(await adapter.read("note.md")).toBe("remote\n");
+			expect(await adapter.read(".obsidian/workspace.json")).toBe("{\"v\":2}\n");
+
+			await engine.close();
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("keeps them across a merge that doesn't touch them", async () => {
+		const { server, seedDir, bareDir, adapter, engine } = await setup();
+		try {
+			await adapter.write("local.md", "local\n");
+			expect(await engine.stageAndCommit("sync", IGNORED)).not.toBeNull();
+			pushRemoteChange(seedDir, bareDir, "note.md", "remote\n", "remote");
+			await engine.fetch("main");
+
+			expect((await engine.mergeUpstream("main")).kind).toBe("merged");
+			expect(await adapter.read("note.md")).toBe("remote\n");
+			expect(await adapter.read("local.md")).toBe("local\n");
+			expect(await adapter.read(".obsidian/workspace.json")).toBe("{\"v\":2}\n");
+			expect(await engine.stageAndCommit("idle", IGNORED)).toBeNull();
+
+			await engine.close();
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("takes the incoming version when the incoming commits change them", async () => {
+		const { server, seedDir, bareDir, adapter, engine } = await setup();
+		try {
+			expect(await engine.stageAndCommit("sync", IGNORED)).toBeNull();
+			pushRemoteChange(seedDir, bareDir, ".obsidian/workspace.json", "{\"v\":9}\n", "remote layout");
+			await engine.fetch("main");
+
+			expect((await engine.mergeUpstream("main")).kind).toBe("fastforward");
+			expect(await adapter.read(".obsidian/workspace.json")).toBe("{\"v\":9}\n");
+
+			await engine.close();
+		} finally {
+			await server.close();
+		}
+	});
+});
+
 describe.skipIf(factory === null)("GitEngine never overwrites a vault edit it has not read", { timeout: 30_000 }, () => {
 	it("refuses a fast-forward that would overwrite a note edited after the change scan, then conflicts on the next sync", async () => {
 		const { server, seedDir, bareDir, baseOid } = await setupSharedRemote("shared.md");

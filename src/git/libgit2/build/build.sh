@@ -383,7 +383,7 @@ EXPORTED_FUNCTIONS='[
   "_halyard_list_refs_with_glob","_halyard_read_blob_at_path",
   "_halyard_remote_fetch","_halyard_remote_push",
   "_halyard_merge_conflict_paths_collect","_halyard_list_paths_with_attribute",
-  "_halyard_merge_commits_opts",
+  "_halyard_merge_commits_opts","_halyard_checkout_changed",
   "_halyard_latest_commit_for_path",
   "_malloc","_free"
 ]'
