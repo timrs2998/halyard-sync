@@ -24,7 +24,8 @@ import type { RequestUrlLike } from "../src/git/http-client";
 import type { GitCryptKeyMaterial } from "../src/auth/secrets";
 import { startGitHttpBackend } from "./libgit2/helpers/git-http-backend";
 import { MockAdapter } from "./helpers/mock-adapter";
-import { VaultMirrorExternalChangeError } from "../src/git/libgit2/fs-backend";
+import { VaultMirrorCaseCollisionError, VaultMirrorExternalChangeError } from "../src/git/libgit2/fs-backend";
+import { CaseInsensitiveAdapter } from "./helpers/case-insensitive-adapter";
 import { loadModuleFactory } from "./libgit2/helpers/test-module";
 import { upsertManagedPluginPolicyBlock } from "../src/sync/plugin-policy";
 import { ConflictResolver } from "../src/sync/conflicts";
@@ -1255,6 +1256,84 @@ describe.skipIf(factory === null)("GitEngine keeps the index stat cache current"
 			// A same-size edit is still a change.
 			await adapter.write("two.md", "TWO\n");
 			expect(await engine.getChangedFiles()).toEqual([{ path: "two.md", status: "modified" }]);
+
+			await engine.close();
+		} finally {
+			await server.close();
+		}
+	});
+});
+
+/** Commits index-only changes to the seed and pushes them, so names that
+ * differ only in case stay apart whatever the test machine's filesystem.
+ * Each entry maps a path to its new content, or to null to remove it. */
+function pushRemoteTree(seedDir: string, bareDir: string, changes: Record<string, string | null>, message: string): void {
+	for (const [path, content] of Object.entries(changes)) {
+		if (content === null) {
+			git(["rm", "--cached", "-q", path], seedDir);
+			continue;
+		}
+		const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: seedDir, input: content })
+			.toString("utf8")
+			.trim();
+		git(["update-index", "--add", "--cacheinfo", `100644,${blob},${path}`], seedDir);
+	}
+	git(["-c", "user.email=seed@test", "-c", "user.name=Seed", "commit", "-q", "-m", message], seedDir);
+	git(["push", bareDir, "main"], seedDir);
+}
+
+describe.skipIf(factory === null)("GitEngine on a case-insensitive filesystem", { timeout: 30_000 }, () => {
+	async function setup(files: Record<string, string>) {
+		const remote = await setupSharedRemote("note.md");
+		pushRemoteTree(remote.seedDir, remote.bareDir, files, "seed");
+		const adapter = new CaseInsensitiveAdapter();
+		await adapter.mkdir(".obsidian");
+		const engine = await makeEngine(adapter, makeRealRequestUrl());
+		await engine.clone({ url: remote.server.url });
+		return { ...remote, adapter, engine };
+	}
+
+	it("applies a folder rename that only changes case, and doesn't commit it back", async () => {
+		const { server, seedDir, bareDir, adapter, engine } = await setup({ "Notes/a.md": "alpha\n" });
+		try {
+			expect(await adapter.read("Notes/a.md")).toBe("alpha\n");
+			pushRemoteTree(seedDir, bareDir, { "Notes/a.md": null, "notes/a.md": "alpha\n" }, "lowercase folder");
+			await engine.fetch("main");
+
+			expect((await engine.mergeUpstream("main")).kind).toBe("fastforward");
+			expect(adapter.folders.has("notes")).toBe(true);
+			expect(adapter.folders.has("Notes")).toBe(false);
+			expect([...adapter.files.keys()]).toContain("notes/a.md");
+			expect(await engine.stageAndCommit("idle", [])).toBeNull();
+
+			await engine.close();
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("refuses an incoming file whose name differs only in case, until one is renamed", async () => {
+		const { server, seedDir, bareDir, adapter, engine } = await setup({ "Foo.md": "local\n" });
+		try {
+			pushRemoteTree(seedDir, bareDir, { "foo.md": "incoming\n" }, "add foo");
+			await engine.fetch("main");
+
+			for (let attempt = 0; attempt < 2; attempt++) {
+				const err = await engine.mergeUpstream("main").catch((e: unknown) => e);
+				expect(err).toBeInstanceOf(VaultMirrorCaseCollisionError);
+				expect((err as Error).message).toContain('"Foo.md" and "foo.md"');
+				expect(await adapter.read("Foo.md")).toBe("local\n");
+				expect(await engine.stageAndCommit("idle", [])).toBeNull();
+			}
+
+			// The user renames their copy; the next sync goes through.
+			await adapter.write("Bar.md", "local\n");
+			await adapter.remove("Foo.md");
+			expect(await engine.stageAndCommit("rename", [])).not.toBeNull();
+			expect((await engine.mergeUpstream("main")).kind).toBe("merged");
+			expect(await adapter.read("Bar.md")).toBe("local\n");
+			expect(await adapter.read("foo.md")).toBe("incoming\n");
+			expect(adapter.files.has("Foo.md")).toBe(false);
 
 			await engine.close();
 		} finally {

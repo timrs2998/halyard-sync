@@ -292,8 +292,14 @@ export class VaultMirror {
 		const parent = parentOf(path);
 		if (parent === "" || this.entries.has(parent)) return;
 		this.ensureParents(parent);
-		this.entries.set(parent, { kind: "dir" });
-		this.newDirs.add(parent);
+		this.addDir(parent);
+	}
+
+	/** Records a directory the mirror did not have. One removed earlier in
+	 * the same operation is still on the adapter, so it is not new. */
+	private addDir(path: string): void {
+		this.entries.set(path, { kind: "dir" });
+		if (!this.removedDirs.delete(path)) this.newDirs.add(path);
 	}
 
 	mkdir(path: string): void {
@@ -304,8 +310,7 @@ export class VaultMirror {
 			throw new VaultMirrorError("EEXIST", "mkdir", path);
 		}
 		this.ensureParents(p);
-		this.entries.set(p, { kind: "dir" });
-		this.newDirs.add(p);
+		this.addDir(p);
 	}
 
 	unlink(path: string): void {
@@ -314,7 +319,9 @@ export class VaultMirror {
 		if (entry === undefined) throw new VaultMirrorError("ENOENT", "unlink", path);
 		if (entry.kind === "dir") throw new VaultMirrorError("EISDIR", "unlink", path);
 		this.entries.delete(p);
-		this.deletions.add(p);
+		// A file the adapter never had (a libgit2 temp or lock file) needs no
+		// removal there.
+		if (this.baselines.has(p)) this.deletions.add(p);
 	}
 
 	rmdir(path: string): void {
@@ -324,7 +331,8 @@ export class VaultMirror {
 			throw new VaultMirrorError("ENOTEMPTY", "rmdir", path);
 		}
 		this.entries.delete(p);
-		this.newDirs.delete(p);
+		// A directory created since the last flush never reached the adapter.
+		if (!this.newDirs.delete(p)) this.removedDirs.add(p);
 	}
 
 	rename(oldPath: string, newPath: string): void {
@@ -335,8 +343,8 @@ export class VaultMirror {
 		this.ensureParents(to);
 		this.entries.delete(from);
 		this.entries.set(to, entry.kind === "file" ? { ...entry, dirty: true } : entry);
-		if (entry.kind === "file") this.deletions.add(from);
-		else this.newDirs.add(to);
+		if (entry.kind === "file" && this.baselines.has(from)) this.deletions.add(from);
+		else if (!this.removedDirs.delete(to)) this.newDirs.add(to);
 	}
 
 	// Symlinks are unsupported vault-wide (same policy as fs-adapter.ts:
@@ -370,6 +378,17 @@ export class VaultMirror {
 	 * them (see `flush()`). */
 	private readonly newDirs = new Set<string>();
 
+	/** Directories read from the adapter and removed in the mirror since the
+	 * last flush. The flush removes them from the adapter if they are still
+	 * empty there. Leaving them behind would keep a folder whose name differs
+	 * only in case from its replacement (which a case-insensitive filesystem
+	 * would then write into), and block writing a file at the same path. */
+	private readonly removedDirs = new Set<string>();
+
+	/** Whether the adapter's filesystem ignores letter case; see
+	 * `isCaseInsensitive()`. Unknown until a probe has succeeded. */
+	private caseInsensitive: boolean | undefined;
+
 	/** Vault paths (outside `.git/`) the most recent `flush()` wrote or
 	 * removed on the adapter, including one that failed part-way on an I/O
 	 * error. */
@@ -392,6 +411,7 @@ export class VaultMirror {
 		this.deletions.clear();
 		this.baselines.clear();
 		this.newDirs.clear();
+		this.removedDirs.clear();
 	}
 
 	/**
@@ -438,6 +458,7 @@ export class VaultMirror {
 		const walk = async (dir: string): Promise<void> => {
 			if (this.entries.get(dir)?.kind !== "dir") this.entries.set(dir, { kind: "dir" });
 			this.newDirs.delete(dir);
+			this.removedDirs.delete(dir);
 			seen.add(dir);
 			const listing = await adapter.list(dir === "" ? "/" : dir);
 			for (const folder of listing.folders) await walk(this.normalize(folder));
@@ -513,6 +534,9 @@ export class VaultMirror {
 		for (const d of [...this.newDirs]) {
 			if (isWithin(d, root)) this.newDirs.delete(d);
 		}
+		for (const d of [...this.removedDirs]) {
+			if (isWithin(d, root)) this.removedDirs.delete(d);
+		}
 		for (const [path, entry] of [...this.entries]) {
 			if (entry.kind === "file" && entry.dirty && isWithin(path, root)) this.entries.delete(path);
 		}
@@ -577,29 +601,14 @@ export class VaultMirror {
 	 */
 	async flush(adapter: DataAdapterLike): Promise<void> {
 		this.flushTouched = new Set();
+		const collisions = await this.findCaseCollisions(adapter);
+		if (collisions.groups.length > 0) {
+			throw new VaultMirrorCaseCollisionError(collisions.groups, collisions.leftoverFolders);
+		}
 		const changed = await this.findExternalChanges(adapter, this.guardedTargets());
 		if (changed.length > 0) throw new VaultMirrorExternalChangeError(changed);
 
 		const yieldCounter = { n: 0 };
-		// Directories first, INCLUDING ones with no files under them at all
-		// (e.g. `git_repository_init` creates empty `.git/objects/info` and
-		// `.git/objects/pack`). Flushing only ever created a directory as a
-		// side effect of writing a file into it, so an empty one never
-		// reached the adapter, and `git_odb_open` failed once the mirror was
-		// re-read from the adapter ("failed to load object database in
-		// '.../objects/'"). Only directories created since the last flush are
-		// visited: every other mirrored directory was read from the adapter,
-		// and checking each one costs a bridge round trip on every sync.
-		// `adapter.mkdir` is recursive on all platforms, so iteration order
-		// doesn't need to be parent-before-child.
-		for (const path of [...this.newDirs]) {
-			if (this.entries.get(path)?.kind === "dir" && !(await adapter.exists(path))) {
-				await adapter.mkdir(path);
-			}
-			this.newDirs.delete(path);
-			await maybeYield(yieldCounter);
-		}
-
 		for (const phase of [FlushPhase.Objects, FlushPhase.WorkingTree, FlushPhase.Index, FlushPhase.Rest]) {
 			// Deletions before writes, so a case-only rename on a
 			// case-insensitive filesystem removes the old name before writing
@@ -609,13 +618,64 @@ export class VaultMirror {
 				if (phase === FlushPhase.WorkingTree) this.flushTouched.add(path);
 				try {
 					await adapter.remove(path === "" ? "/" : path);
-				} catch {
-					// Already gone, or was a directory (rename/unlink only ever
-					// tracks file deletions above) — best-effort, matches
-					// ObsidianFs's own tolerance of adapter quirks.
+				} catch (err) {
+					// Already gone is fine. A file that is still there would
+					// come back as an untracked file on the next sync, or, on a
+					// case-only rename, keep its old name when the new one is
+					// written into it.
+					if ((await adapter.stat(path))?.type === "file") {
+						const hint = "If another app has it open, close it and sync again.";
+						if (!(err instanceof Error)) throw err;
+						err.message = `Couldn't remove "${path}" (${err.message}). ${hint}`;
+						throw err;
+					}
 				}
 				this.deletions.delete(path);
 				this.baselines.delete(path);
+				await maybeYield(yieldCounter);
+			}
+			// Then removed directories, deepest first, while they are empty.
+			// Non-recursive, so a file someone added there since the mirror
+			// read it keeps the folder in place.
+			const removed = [...this.removedDirs].filter((d) => flushPhaseOf(d) === phase);
+			removed.sort((a, b) => b.split("/").length - a.split("/").length);
+			const leftBehind = new Map<string, string>();
+			for (const path of removed) {
+				try {
+					if ((await adapter.stat(path))?.type === "folder") await adapter.rmdir(path, false);
+				} catch {
+					// Not empty: leave it.
+					leftBehind.set(foldPath(path), path);
+				}
+				this.removedDirs.delete(path);
+				await maybeYield(yieldCounter);
+			}
+			// New directories, INCLUDING ones with no files under them at all
+			// (e.g. `git_repository_init` creates empty `.git/objects/info` and
+			// `.git/objects/pack`). Flushing only ever created a directory as a
+			// side effect of writing a file into it, so an empty one never
+			// reached the adapter, and `git_odb_open` failed once the mirror
+			// was re-read from the adapter ("failed to load object database in
+			// '.../objects/'"). Only directories created since the last flush
+			// are visited: every other mirrored directory was read from the
+			// adapter, and checking each one costs a bridge round trip on every
+			// sync. `adapter.mkdir` is recursive on all platforms, so iteration
+			// order doesn't need to be parent-before-child.
+			for (const path of [...this.newDirs]) {
+				if (flushPhaseOf(path) !== phase) continue;
+				if (this.entries.get(path)?.kind === "dir" && !(await adapter.exists(path))) {
+					await adapter.mkdir(path);
+				} else {
+					// Someone put a file in the old-case folder after the
+					// mirror read it, so it could not be removed, and the new
+					// name resolves to it. Writing on would file everything
+					// under the old name. HEAD has not moved yet.
+					const old = leftBehind.get(foldPath(path));
+					if (old !== undefined && old !== path) {
+						throw new VaultMirrorCaseCollisionError([[old, path].sort()], [old], true);
+					}
+				}
+				this.newDirs.delete(path);
 				await maybeYield(yieldCounter);
 			}
 			for (const [path, entry] of this.entries) {
@@ -653,6 +713,95 @@ export class VaultMirror {
 			if (!isGitInternal(path)) targets.push(path);
 		}
 		return targets;
+	}
+
+	/**
+	 * Groups of working-tree paths this flush would create that the adapter
+	 * cannot keep apart, such as an incoming `foo.md` next to `Foo.md`, or an
+	 * incoming `notes/` folder while `Notes/` still holds a file. Git keeps
+	 * them apart, but a case-insensitive filesystem (Windows, macOS, iOS, most
+	 * Android shared storage) would write both to one file or folder, and the
+	 * next sync would commit that as a change.
+	 *
+	 * Only paths created since the last flush are checked: the adapter
+	 * cannot have listed two names that are one file. Makes no adapter calls
+	 * unless such a pair exists.
+	 */
+	private async findCaseCollisions(adapter: DataAdapterLike): Promise<{ groups: string[][]; leftoverFolders: string[] }> {
+		const created = new Set<string>();
+		for (const [path, entry] of this.entries) {
+			if (isGitInternal(path)) continue;
+			if (entry.kind === "file" ? entry.dirty && !this.baselines.has(path) : this.newDirs.has(path)) {
+				created.add(path);
+			}
+		}
+		if (created.size === 0) return { groups: [], leftoverFolders: [] };
+		const createdFolds = new Set([...created].map(foldPath));
+		const groups = new Map<string, string[]>();
+		for (const path of this.entries.keys()) {
+			if (path === "" || isGitInternal(path)) continue;
+			const key = foldPath(path);
+			if (!createdFolds.has(key)) continue;
+			const group = groups.get(key);
+			if (group === undefined) groups.set(key, [path]);
+			else group.push(path);
+		}
+
+		const collisions: string[][] = [];
+		const leftoverFolders: string[] = [];
+		for (const group of groups.values()) {
+			if (group.length < 2) continue;
+			const known = group.find((p) => !created.has(p));
+			if (known !== undefined) {
+				// The adapter already has one of them: it collides if a new
+				// name already resolves to that same file or folder.
+				const st = await adapter.stat(known);
+				for (const p of group) {
+					if (p === known) continue;
+					const other = await adapter.stat(p);
+					if (st !== null && other !== null && sameEntry(st, other)) {
+						collisions.push(group.sort());
+						if (this.entries.get(known)?.kind === "dir") leftoverFolders.push(known);
+						break;
+					}
+				}
+			} else if (new Set(group.map((p) => p.toLowerCase())).size < group.length &&
+				(await this.isCaseInsensitive(adapter))) {
+				collisions.push(group.sort());
+			}
+		}
+		return { groups: collisions, leftoverFolders };
+	}
+
+	/**
+	 * Probes the adapter with a known working-tree path in the opposite case.
+	 * Folders come first, since they rarely change between the two stats.
+	 * Only plain ASCII names are used: full Unicode case mapping (`ß` to `SS`)
+	 * is not how filesystems fold names. `.git` is skipped because it can sit
+	 * in a case-sensitive directory inside a case-insensitive vault (WSL).
+	 * Only a positive answer is cached; a negative one is cheap to repeat and
+	 * is only ever asked for when two new names collide.
+	 */
+	private async isCaseInsensitive(adapter: DataAdapterLike): Promise<boolean> {
+		if (this.caseInsensitive) return true;
+		const folders: string[] = [];
+		const files: string[] = [];
+		for (const [path, entry] of this.entries) {
+			if (path === "" || isGitInternal(path) || !/^[\x20-\x7e]*[A-Za-z][\x20-\x7e]*$/.test(path)) continue;
+			if (entry.kind === "dir" && !this.newDirs.has(path)) folders.push(path);
+			else if (entry.kind === "file" && this.baselines.has(path)) files.push(path);
+		}
+		for (const known of [...folders, ...files].slice(0, 3)) {
+			const st = await adapter.stat(known);
+			if (st === null) continue;
+			const flipped = await adapter.stat(flipCase(known));
+			if (flipped !== null && flipped.type === st.type) {
+				this.caseInsensitive = true;
+				return true;
+			}
+			return false;
+		}
+		return false;
 	}
 
 	/** The `targets` whose adapter file differs from what the mirror last
@@ -744,6 +893,20 @@ function foldPath(path: string): string {
 	return path.normalize("NFC").toLowerCase();
 }
 
+function flipCase(path: string): string {
+	let out = "";
+	for (const ch of path) {
+		const lower = ch.toLowerCase();
+		out += lower === ch ? ch.toUpperCase() : lower;
+	}
+	return out;
+}
+
+/** Two stats that describe the same file or folder. */
+function sameEntry(a: AdapterStatLike, b: AdapterStatLike): boolean {
+	return a.type === b.type && a.mtime === b.mtime && a.ctime === b.ctime && a.size === b.size;
+}
+
 function isGitInternal(path: string): boolean {
 	return path === ".git" || path.startsWith(".git/");
 }
@@ -775,6 +938,44 @@ export class VaultMirrorExternalChangeError extends Error {
 		);
 		this.name = "VaultMirrorExternalChangeError";
 	}
+}
+
+/**
+ * `VaultMirror.flush()` would have created paths that differ only in letter
+ * case (or accent encoding) from another path, on a filesystem that treats
+ * them as one, and wrote nothing. Each group lists the vault-relative paths
+ * that collide.
+ */
+export class VaultMirrorCaseCollisionError extends Error {
+	/** `leftoverFolders` are existing folders in `groups` that still hold
+	 * files while a folder whose name differs only in case is being created,
+	 * typically a remote rename of the folder that only changed its case. */
+	constructor(readonly groups: string[][], readonly leftoverFolders: string[] = [], partial = false) {
+		super(describeCaseCollisions(groups, leftoverFolders, partial));
+		this.name = "VaultMirrorCaseCollisionError";
+	}
+}
+
+function describeCaseCollisions(groups: string[][], leftoverFolders: string[], partial: boolean): string {
+	const leftovers = new Set(leftoverFolders);
+	const sentences = groups.slice(0, 3).map((group) => {
+		const old = group.find((p) => leftovers.has(p));
+		if (old !== undefined) {
+			const renamed = group.find((p) => p !== old) ?? old;
+			return `The incoming changes move "${old}" to "${renamed}", which this device's file system ` +
+				`treats as the same folder, and "${old}" still holds files (possibly ones that aren't ` +
+				`synced, such as ignored files). Rename the folder to "${renamed}" or move those files ` +
+				"out, then sync again.";
+		}
+		return `Can't sync ${group.map((p) => `"${p}"`).join(" and ")}: the names differ only in ` +
+			"capitalization, and this device's file system treats them as the same. Rename or delete " +
+			"one of them, on this device or another, then sync again.";
+	});
+	if (groups.length > 3) sentences.push(`${groups.length - 3} more like this.`);
+	const outcome = partial
+		? "Some old files were already removed; the next sync brings in their new versions."
+		: "Nothing was changed.";
+	return `${sentences.join(" ")} ${outcome}`;
 }
 
 // ---------------------------------------------------------------------------

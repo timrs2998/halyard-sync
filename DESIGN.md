@@ -157,8 +157,16 @@ pure-JS reimplementation:
   (`halyard_checkout_changed`). A tracked file the plugin never commits, such as
   `.obsidian/workspace.json` under the default ignores, keeps its local edits unless
   the incoming commits change it, in which case the incoming version wins.
-- **Flush order:** objects, then the working tree (deletions before writes), then
-  `.git/index`, then refs and HEAD. A flush that fails part-way (an I/O error)
+- **Names that differ only in case:** on a case-insensitive filesystem (Windows,
+  macOS, iOS, most Android shared storage), a flush that would create a file or
+  folder whose name matches another apart from capitalization, such as an incoming
+  `foo.md` next to `Foo.md`, writes nothing and says which names collide. Renaming
+  or deleting one of them, on any device, lets the next sync through. A folder
+  renamed only in case is applied by removing the emptied old folder before
+  creating the new one. On a filesystem that keeps case, both names are written.
+- **Flush order:** within each of objects, the working tree, `.git/index`, then refs
+  and HEAD: file deletions, then folders git removed (only while still empty), then
+  new folders, then writes. A flush that fails part-way (an I/O error)
   leaves HEAD where it was, so the files already written look like local edits
   matching the incoming commit, and the next sync commits and merges them cleanly.
   A merge whose flush fails part-way puts back any remote-managed plugin files it

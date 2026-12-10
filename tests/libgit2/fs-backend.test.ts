@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import { VaultMirror, VaultMirrorError, VaultMirrorExternalChangeError } from "../../src/git/libgit2/fs-backend";
+import {
+	VaultMirror,
+	VaultMirrorCaseCollisionError,
+	VaultMirrorError,
+	VaultMirrorExternalChangeError,
+} from "../../src/git/libgit2/fs-backend";
+import { CaseInsensitiveAdapter } from "../helpers/case-insensitive-adapter";
 import { MockAdapter } from "../helpers/mock-adapter";
 
 describe("VaultMirror path normalization", () => {
@@ -660,23 +666,227 @@ describe("VaultMirror.refresh failure part-way", () => {
 	});
 });
 
-/** Resolves paths case-insensitively, as Windows, macOS and iOS do, while
- * keeping each file's original name. */
-class CaseInsensitiveAdapter extends MockAdapter {
-	private resolve(path: string): string {
-		for (const key of this.files.keys()) if (key.toLowerCase() === path.toLowerCase()) return key;
-		return path;
-	}
-	override async stat(path: string) {
-		return super.stat(this.resolve(path));
-	}
-	override async readBinary(path: string) {
-		return super.readBinary(this.resolve(path));
-	}
-	override async writeBinary(path: string, data: ArrayBuffer) {
-		return super.writeBinary(this.resolve(path), data);
-	}
-	override async remove(path: string) {
-		return super.remove(this.resolve(path));
-	}
-}
+const bytes = (text: string) => new TextEncoder().encode(text);
+
+describe("VaultMirror names that differ only in case", () => {
+	it("refuses an incoming file next to a local one that differs only in case, and says why", async () => {
+		const adapter = new CaseInsensitiveAdapter();
+		await adapter.write("Foo.md", "local");
+		const mirror = new VaultMirror();
+		await mirror.hydrateAll(adapter);
+		mirror.writeFile("foo.md", bytes("incoming"));
+		adapter.log = [];
+
+		const err = await mirror.flush(adapter).catch((e: unknown) => e);
+		expect(err).toBeInstanceOf(VaultMirrorCaseCollisionError);
+		expect((err as Error).message).toContain('"Foo.md" and "foo.md"');
+		expect((err as Error).message).toMatch(/capitalization/);
+		expect(await adapter.read("Foo.md")).toBe("local");
+		expect(adapter.log).toEqual([]);
+	});
+
+	it("keeps both on a case-sensitive filesystem", async () => {
+		const adapter = new MockAdapter();
+		await adapter.write("Foo.md", "local");
+		const mirror = new VaultMirror();
+		await mirror.hydrateAll(adapter);
+		mirror.writeFile("foo.md", bytes("incoming"));
+
+		await mirror.flush(adapter);
+		expect(await adapter.read("Foo.md")).toBe("local");
+		expect(await adapter.read("foo.md")).toBe("incoming");
+	});
+
+	it("refuses two new files that differ only in case when the filesystem ignores case", async () => {
+		const adapter = new CaseInsensitiveAdapter();
+		await adapter.mkdir(".obsidian");
+		const mirror = new VaultMirror();
+		await mirror.hydrateAll(adapter);
+		mirror.writeFile("Foo.md", bytes("one"));
+		mirror.writeFile("foo.md", bytes("two"));
+
+		await expect(mirror.flush(adapter)).rejects.toBeInstanceOf(VaultMirrorCaseCollisionError);
+		expect(adapter.files.size).toBe(0);
+	});
+
+	it("writes two new files that differ only in case when the filesystem keeps case", async () => {
+		const adapter = new MockAdapter();
+		await adapter.mkdir(".obsidian");
+		const mirror = new VaultMirror();
+		await mirror.hydrateAll(adapter);
+		mirror.writeFile("Foo.md", bytes("one"));
+		mirror.writeFile("foo.md", bytes("two"));
+
+		await mirror.flush(adapter);
+		expect([...adapter.files.keys()].sort()).toEqual(["Foo.md", "foo.md"]);
+	});
+
+	it("renames a folder whose name changed only in case", async () => {
+		const adapter = new CaseInsensitiveAdapter();
+		await adapter.mkdir("Notes/Sub");
+		await adapter.write("Notes/Sub/a.md", "alpha");
+		const mirror = new VaultMirror();
+		await mirror.hydrateAll(adapter);
+		// What a checkout does: remove the old files and their emptied folders,
+		// then write the new ones.
+		mirror.unlink("Notes/Sub/a.md");
+		mirror.rmdir("Notes/Sub");
+		mirror.rmdir("Notes");
+		mirror.writeFile("notes/sub/a.md", bytes("alpha"));
+
+		await mirror.flush(adapter);
+		expect([...adapter.files.keys()]).toEqual(["notes/sub/a.md"]);
+		expect([...adapter.folders].sort()).toEqual(["notes", "notes/sub"]);
+		await mirror.refresh(adapter);
+		expect(mirror.readdir("")).toEqual(["notes"]);
+	});
+
+	it("refuses a folder case rename while the old folder still holds a file", async () => {
+		const adapter = new CaseInsensitiveAdapter();
+		await adapter.mkdir("Notes");
+		await adapter.write("Notes/a.md", "alpha");
+		await adapter.write("Notes/b.md", "bravo");
+		const mirror = new VaultMirror();
+		await mirror.hydrateAll(adapter);
+		mirror.unlink("Notes/a.md");
+		mirror.writeFile("notes/a.md", bytes("alpha"));
+
+		const err = await mirror.flush(adapter).catch((e: unknown) => e);
+		expect(err).toBeInstanceOf(VaultMirrorCaseCollisionError);
+		expect((err as VaultMirrorCaseCollisionError).groups).toEqual([["Notes", "notes"]]);
+		expect((err as VaultMirrorCaseCollisionError).leftoverFolders).toEqual(["Notes"]);
+		expect((err as Error).message).toMatch(/Rename the folder to "notes" or move those files out/);
+		expect(await adapter.read("Notes/a.md")).toBe("alpha");
+	});
+
+	it("probes case with a plain ASCII name, not one whose case mapping changes its length", async () => {
+		const adapter = new CaseInsensitiveAdapter();
+		await adapter.write("Straße.md", "street");
+		await adapter.write("Note.md", "note");
+		const mirror = new VaultMirror();
+		await mirror.hydrateAll(adapter);
+		mirror.writeFile("Foo.md", bytes("one"));
+		mirror.writeFile("foo.md", bytes("two"));
+
+		await expect(mirror.flush(adapter)).rejects.toBeInstanceOf(VaultMirrorCaseCollisionError);
+		expect(adapter.files.has("Foo.md")).toBe(false);
+	});
+
+	it("stops before moving HEAD when a file lands in the old-case folder during the flush window", async () => {
+		const adapter = new CaseInsensitiveAdapter();
+		await adapter.mkdir("Notes");
+		await adapter.mkdir(".git");
+		await adapter.write("Notes/a.md", "alpha");
+		await adapter.write(".git/HEAD", "old");
+		const mirror = new VaultMirror();
+		await mirror.hydrateAll(adapter);
+		mirror.unlink("Notes/a.md");
+		mirror.rmdir("Notes");
+		mirror.writeFile("notes/a.md", bytes("alpha"));
+		mirror.writeFile(".git/HEAD", bytes("new"));
+		await adapter.write("Notes/typed.md", "typed meanwhile");
+
+		const err = await mirror.flush(adapter).catch((e: unknown) => e);
+		expect(err).toBeInstanceOf(VaultMirrorCaseCollisionError);
+		expect((err as Error).message).toMatch(/already removed/);
+		expect(await adapter.read(".git/HEAD")).toBe("old");
+		expect(await adapter.read("Notes/typed.md")).toBe("typed meanwhile");
+	});
+});
+
+describe("VaultMirror removed folders", () => {
+	it("removes a folder git removed, so a file can take its name", async () => {
+		const adapter = new MockAdapter();
+		await adapter.mkdir(".git/refs/heads/topic");
+		await adapter.write(".git/refs/heads/topic/one", "oid");
+		const mirror = new VaultMirror();
+		await mirror.hydrateAll(adapter);
+		mirror.unlink(".git/refs/heads/topic/one");
+		mirror.rmdir(".git/refs/heads/topic");
+		mirror.writeFile(".git/refs/heads/topic", bytes("oid"));
+
+		await mirror.flush(adapter);
+		expect(adapter.folders.has(".git/refs/heads/topic")).toBe(false);
+		expect(await adapter.read(".git/refs/heads/topic")).toBe("oid");
+	});
+
+	it("leaves a removed folder that gained a file since it was read", async () => {
+		const adapter = new MockAdapter();
+		await adapter.mkdir("old");
+		await adapter.write("old/a.md", "alpha");
+		const mirror = new VaultMirror();
+		await mirror.hydrateAll(adapter);
+		mirror.unlink("old/a.md");
+		mirror.rmdir("old");
+		await adapter.write("old/new.md", "typed meanwhile");
+
+		await mirror.flush(adapter);
+		expect(await adapter.read("old/new.md")).toBe("typed meanwhile");
+		expect(adapter.files.has("old/a.md")).toBe(false);
+	});
+
+	it("does not touch the adapter for a folder created and removed between flushes", async () => {
+		const adapter = new MockAdapter();
+		const mirror = new VaultMirror();
+		await mirror.hydrateAll(adapter);
+		mirror.mkdir("tmp");
+		mirror.rmdir("tmp");
+		adapter.log = [];
+
+		await mirror.flush(adapter);
+		expect(adapter.log).toEqual([]);
+	});
+
+	it("keeps a folder that was removed and created again", async () => {
+		const adapter = new MockAdapter();
+		await adapter.mkdir("keep");
+		const mirror = new VaultMirror();
+		await mirror.hydrateAll(adapter);
+		mirror.rmdir("keep");
+		mirror.mkdir("keep");
+		adapter.log = [];
+
+		await mirror.flush(adapter);
+		expect(adapter.folders.has("keep")).toBe(true);
+		expect(adapter.log).toEqual([]);
+	});
+
+	it("fails when a deleted file is still there after removing it", async () => {
+		const adapter = await seededAdapter();
+		const mirror = new VaultMirror();
+		await mirror.hydrateAll(adapter);
+		mirror.unlink("a.md");
+		adapter.remove = async () => {
+			throw new Error("file is locked");
+		};
+
+		await expect(mirror.flush(adapter)).rejects.toThrow(/Couldn't remove "a.md" \(file is locked\)/);
+	});
+
+	it("tolerates a deleted file that is already gone", async () => {
+		const adapter = await seededAdapter();
+		const mirror = new VaultMirror();
+		await mirror.hydrateAll(adapter);
+		mirror.unlink("a.md");
+		adapter.files.delete("a.md");
+
+		await mirror.flush(adapter);
+		expect(adapter.files.has("a.md")).toBe(false);
+	});
+
+	it("never removes a file the adapter never had", async () => {
+		const adapter = new MockAdapter();
+		await adapter.mkdir(".git");
+		const mirror = new VaultMirror();
+		await mirror.hydrateAll(adapter);
+		mirror.writeFile(".git/config.lock", bytes("[core]"));
+		mirror.rename(".git/config.lock", ".git/config");
+		mirror.writeFile("scratch.tmp", bytes("x"));
+		mirror.unlink("scratch.tmp");
+		adapter.log = [];
+
+		await mirror.flush(adapter);
+		expect(adapter.log.filter(([op]) => op === "remove")).toEqual([]);
+		expect(await adapter.read(".git/config")).toBe("[core]");
+	});
+});

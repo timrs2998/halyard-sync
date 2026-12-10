@@ -105,6 +105,10 @@ export class MockAdapter implements DataAdapterLike {
 		if (!this.folders.has(path)) {
 			throw new Error(`Folder does not exist: ${path}`);
 		}
+		const inside = (p: string) => p.startsWith(`${path}/`);
+		if (!recursive && ([...this.files.keys()].some(inside) || [...this.folders].some(inside))) {
+			throw new Error(`Folder is not empty: ${path}`);
+		}
 		this.folders.delete(path);
 		if (recursive) {
 			for (const f of [...this.files.keys()]) {
