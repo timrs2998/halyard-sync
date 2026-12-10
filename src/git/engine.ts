@@ -1226,6 +1226,18 @@ export class GitEngine {
 		return repo.resolveRef(`refs/heads/${branch}`);
 	}
 
+	/** True when `ancestor` is `descendant` or in its history. False when
+	 * either commit is missing locally. */
+	async isAncestor(ancestor: string, descendant: string): Promise<boolean> {
+		if (ancestor === descendant) return true;
+		const repo = await this.ensureRepo();
+		try {
+			return (await repo.findMergeBase(ancestor, descendant)) === ancestor;
+		} catch {
+			return false;
+		}
+	}
+
 	/** Oid of the remote-tracking ref, or null if never fetched. */
 	async remoteTrackingRef(branch: string): Promise<string | null> {
 		const repo = await this.ensureRepo();

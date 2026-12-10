@@ -28,7 +28,7 @@ import { VaultMirrorCaseCollisionError, VaultMirrorExternalChangeError } from ".
 import { CaseInsensitiveAdapter } from "./helpers/case-insensitive-adapter";
 import { loadModuleFactory } from "./libgit2/helpers/test-module";
 import { upsertManagedPluginPolicyBlock } from "../src/sync/plugin-policy";
-import { ConflictResolver } from "../src/sync/conflicts";
+import { ConflictResolver, type ParkedConflict } from "../src/sync/conflicts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MODULE_JS = join(__dirname, "..", "src", "git", "libgit2", "build", "dist", "halyard-libgit2.js");
@@ -1334,6 +1334,79 @@ describe.skipIf(factory === null)("GitEngine on a case-insensitive filesystem", 
 			expect(await adapter.read("Bar.md")).toBe("local\n");
 			expect(await adapter.read("foo.md")).toBe("incoming\n");
 			expect(adapter.files.has("Foo.md")).toBe(false);
+
+			await engine.close();
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("keeps one conflict branch and pull request while the reset keeps failing", async () => {
+		const { server, seedDir, bareDir, adapter, engine } = await setup({ "Foo.md": "one\n" });
+		try {
+			git(["config", "http.receivepack", "true"], bareDir);
+			await adapter.write("note.md", "local\n");
+			expect(await engine.stageAndCommit("local", [])).not.toBeNull();
+			// The remote edits the same note and gains a name this device can't hold.
+			pushRemoteTree(seedDir, bareDir, { "note.md": "remote\n", "foo.md": "two\n" }, "remote");
+
+			const prCalls: string[] = [];
+			let parked: ParkedConflict | null = null;
+			let clock = new Date(2026, 6, 19, 14, 0, 0).getTime();
+			const resolver = new ConflictResolver({
+				engine: {
+					push: (o) => engine.push(o),
+					fetch: (b) => engine.fetch(b),
+					hardResetToRemote: (b, o) => engine.hardResetToRemote(b, o),
+					stageAndCommit: (m, p) => engine.stageAndCommit(m, p),
+					remoteManagedPluginPolicyPatterns: (b) => engine.remoteManagedPluginPolicyPatterns(b),
+					localRef: (b) => engine.localRef(b),
+					remoteTrackingRef: (b) => engine.remoteTrackingRef(b),
+					isAncestor: (a, d) => engine.isAncestor(a, d),
+					listRemoteRef: (b) => engine.listRemoteRef(b),
+				},
+				provider: () => ({
+					createPullRequest: async (params) => {
+						prCalls.push(params.sourceBranch);
+						return { url: "https://example.com/pr/1" };
+					},
+				}),
+				getToken: async () => "tok",
+				branch: () => "main",
+				deviceName: () => "dev",
+				repoPath: () => "owner/repo",
+				pauseAutoSync: () => {},
+				now: () => new Date((clock += 60_000)),
+				parked: {
+					get: () => parked,
+					set: async (value) => {
+						parked = value;
+					},
+				},
+			});
+			const sync = async () => {
+				await engine.fetch("main");
+				expect((await engine.mergeUpstream("main")).kind).toBe("conflict");
+				return resolver.apply("prBranch", ["note.md"]);
+			};
+			const conflictRefs = () =>
+				git(["for-each-ref", "--format=%(refname)"], bareDir).split("\n").filter((r) => r.includes("sync-conflict"));
+
+			await expect(sync()).rejects.toBeInstanceOf(VaultMirrorCaseCollisionError);
+			await expect(sync()).rejects.toBeInstanceOf(VaultMirrorCaseCollisionError);
+			expect(conflictRefs()).toEqual([`refs/heads/${prCalls[0]}`]);
+			expect(prCalls).toHaveLength(1);
+
+			// Another device renames the clashing file; the next sync converges.
+			pushRemoteTree(seedDir, bareDir, { "foo.md": null, "foo2.md": "two\n" }, "rename");
+			const result = await sync();
+			expect(result).toMatchObject({ kind: "resolved", branch: prCalls[0], prUrl: "https://example.com/pr/1" });
+			expect(prCalls).toHaveLength(1);
+			expect(conflictRefs()).toHaveLength(1);
+			expect(git(["show", `${conflictRefs()[0]}:note.md`], bareDir)).toBe("local");
+			expect(await adapter.read("note.md")).toBe("remote\n");
+			expect(await adapter.read("foo2.md")).toBe("two\n");
+			expect(parked).toBeNull();
 
 			await engine.close();
 		} finally {

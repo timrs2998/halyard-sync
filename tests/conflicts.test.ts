@@ -5,6 +5,7 @@ import {
 	formatConflictTimestamp,
 	generateDeviceName,
 	type ConflictResolverOptions,
+	type ParkedConflict,
 } from "../src/sync/conflicts";
 import { VaultMirrorExternalChangeError } from "../src/git/libgit2/fs-backend";
 
@@ -215,6 +216,188 @@ describe("ConflictResolver prBranch", () => {
 		await expect(h.resolver.apply("prBranch", ["a.md"])).rejects.toBeInstanceOf(VaultMirrorExternalChangeError);
 		expect(h.pushes.length).toBeLessThanOrEqual(3);
 		expect(h.prCalls).toHaveLength(1);
+	});
+
+	describe("when the reset fails after the branch was pushed", () => {
+		/** Commits as child -> parent, so `isAncestor` can walk them. */
+		function withHistory(h: ResolverHarness, parents: Record<string, string>) {
+			const engine = (h.resolver as unknown as { opts: ConflictResolverOptions }).opts;
+			const state = { head: "h1", remote: "r1" as string | null, failReset: true, now: WHEN };
+			let parked: ParkedConflict | null = null;
+			const serverBranches = new Map<string, string>();
+			const push = engine.engine.push.bind(engine.engine);
+			engine.engine.push = async (o) => {
+				const result = await push(o);
+				if (o?.remoteRef !== undefined) serverBranches.set(o.remoteRef, state.head);
+				return result;
+			};
+			engine.engine.listRemoteRef = async (name) => {
+				const oid = serverBranches.get(name);
+				return oid === undefined ? null : { oid };
+			};
+			engine.engine.localRef = async () => state.head;
+			engine.engine.remoteTrackingRef = async () => state.remote;
+			engine.engine.isAncestor = async (ancestor, descendant) => {
+				for (let c: string | undefined = descendant; c !== undefined; c = parents[c]) {
+					if (c === ancestor) return true;
+				}
+				return false;
+			};
+			const reset = engine.engine.hardResetToRemote.bind(engine.engine);
+			engine.engine.hardResetToRemote = async (branch, opts) => {
+				if (state.failReset) throw new Error("names differ only in capitalization");
+				return reset(branch, opts);
+			};
+			engine.parked = {
+				get: () => parked,
+				set: async (value) => {
+					parked = value;
+				},
+			};
+			engine.now = () => state.now;
+			return { state, parked: () => parked, serverBranches };
+		}
+
+		const FIRST = "sync-conflict/desktop-a1b2-20260719-142305";
+		const LATER = new Date(2026, 6, 19, 15, 0, 0);
+
+		it("adds to the same branch and pull request on the next conflict", async () => {
+			const h = makeResolver();
+			const { state, parked } = withHistory(h, { h2: "h1" });
+
+			await expect(h.resolver.apply("prBranch", ["a.md"])).rejects.toThrow(/capitalization/);
+			expect(parked()).toEqual({ baseBranch: "main", conflictBranch: FIRST, oid: "h1", prUrl: "https://example.com/pr/1" });
+
+			// The user fixes the cause; their fix is committed on top.
+			state.head = "h2";
+			state.now = LATER;
+			state.failReset = false;
+			const result = await h.resolver.apply("prBranch", ["a.md"]);
+
+			expect(h.pushes.map((p) => p.remoteRef)).toEqual([FIRST, FIRST]);
+			expect(h.prCalls).toHaveLength(1);
+			expect(result).toMatchObject({ kind: "resolved", branch: FIRST, prUrl: "https://example.com/pr/1" });
+			if (result.kind === "resolved") expect(result.message).toMatch(/added to branch .* its open pull request/);
+			expect(parked()).toBeNull();
+		});
+
+		it("keeps reusing it while the reset keeps failing", async () => {
+			const h = makeResolver();
+			const { state } = withHistory(h, {});
+			for (let i = 0; i < 3; i++) {
+				state.now = new Date(WHEN.getTime() + i * 60_000);
+				await expect(h.resolver.apply("prBranch", ["a.md"])).rejects.toThrow();
+			}
+			expect(h.pushes.map((p) => p.remoteRef)).toEqual([FIRST, FIRST, FIRST]);
+			expect(h.prCalls).toHaveLength(1);
+		});
+
+		it("tries again to open a pull request when the first attempt couldn't", async () => {
+			const h = makeResolver({ prResult: new Error("rate limited") });
+			const { state } = withHistory(h, {});
+			await expect(h.resolver.apply("prBranch", ["a.md"])).rejects.toThrow();
+			const opts = (h.resolver as unknown as { opts: ConflictResolverOptions }).opts;
+			opts.provider = () => ({
+				createPullRequest: async (params) => {
+					h.prCalls.push({ repoPath: params.repoPath, sourceBranch: params.sourceBranch, targetBranch: params.targetBranch });
+					return { url: "https://example.com/pr/2" };
+				},
+			});
+			state.failReset = false;
+			state.now = LATER;
+			const result = await h.resolver.apply("prBranch", ["a.md"]);
+
+			expect(h.prCalls.map((c) => c.sourceBranch)).toEqual([FIRST, FIRST]);
+			expect(result).toMatchObject({ kind: "resolved", branch: FIRST, prUrl: "https://example.com/pr/2" });
+		});
+
+		it("opens a new branch when the remembered one is gone from the server", async () => {
+			const h = makeResolver();
+			const { state, serverBranches } = withHistory(h, { h2: "h1" });
+			await expect(h.resolver.apply("prBranch", ["a.md"])).rejects.toThrow();
+			serverBranches.delete(FIRST); // the pull request was closed and its branch deleted
+			state.head = "h2";
+			state.now = LATER;
+			state.failReset = false;
+			const result = await h.resolver.apply("prBranch", ["a.md"]);
+
+			expect(h.prCalls).toHaveLength(2);
+			expect(result).toMatchObject({ kind: "resolved", branch: "sync-conflict/desktop-a1b2-20260719-150000" });
+		});
+
+		it("opens a new branch when someone else moved the remembered one", async () => {
+			const h = makeResolver();
+			const { state, serverBranches } = withHistory(h, { h2: "h1" });
+			await expect(h.resolver.apply("prBranch", ["a.md"])).rejects.toThrow();
+			serverBranches.set(FIRST, "someone-elses-commit");
+			state.head = "h2";
+			state.now = LATER;
+			state.failReset = false;
+			await h.resolver.apply("prBranch", ["a.md"]);
+
+			expect(h.prCalls).toHaveLength(2);
+		});
+
+		it("opens a new branch once the parked commits reached the remote", async () => {
+			const h = makeResolver();
+			const { state } = withHistory(h, { r2: "h1", h2: "h1" });
+			await expect(h.resolver.apply("prBranch", ["a.md"])).rejects.toThrow();
+			state.remote = "r2"; // the pull request was merged
+			state.head = "h2";
+			state.now = LATER;
+			state.failReset = false;
+			await h.resolver.apply("prBranch", ["b.md"]);
+
+			expect(h.pushes.map((p) => p.remoteRef)).toEqual([FIRST, "sync-conflict/desktop-a1b2-20260719-150000"]);
+			expect(h.prCalls).toHaveLength(2);
+		});
+
+		it("opens a new branch when the vault no longer builds on the parked commits", async () => {
+			const h = makeResolver();
+			const { state } = withHistory(h, {});
+			await expect(h.resolver.apply("prBranch", ["a.md"])).rejects.toThrow();
+			state.head = "unrelated";
+			state.now = LATER;
+			state.failReset = false;
+			await h.resolver.apply("prBranch", ["a.md"]);
+
+			expect(h.prCalls).toHaveLength(2);
+		});
+
+		it("opens a new branch when the remembered one can't be pushed to", async () => {
+			const h = makeResolver();
+			const { state } = withHistory(h, { h2: "h1" });
+			await expect(h.resolver.apply("prBranch", ["a.md"])).rejects.toThrow();
+			const opts = (h.resolver as unknown as { opts: ConflictResolverOptions }).opts;
+			const push = opts.engine.push.bind(opts.engine);
+			opts.engine.push = async (o) => {
+				// Someone moved the branch on the host: not a fast-forward.
+				if (o?.remoteRef === FIRST) throw new Error("non-fast-forward");
+				return push(o);
+			};
+			state.head = "h2";
+			state.now = LATER;
+			state.failReset = false;
+			const result = await h.resolver.apply("prBranch", ["a.md"]);
+
+			const second = "sync-conflict/desktop-a1b2-20260719-150000";
+			expect(h.pushes.map((p) => p.remoteRef)).toEqual([FIRST, second]);
+			expect(h.prCalls.map((c) => c.sourceBranch)).toEqual([FIRST, second]);
+			expect(result).toMatchObject({ kind: "resolved", branch: second });
+		});
+
+		it("opens a new branch for a conflict on another branch", async () => {
+			const h = makeResolver();
+			const { state } = withHistory(h, {});
+			await expect(h.resolver.apply("prBranch", ["a.md"])).rejects.toThrow();
+			const opts = (h.resolver as unknown as { opts: ConflictResolverOptions }).opts;
+			opts.branch = () => "notes";
+			state.now = LATER;
+			state.failReset = false;
+			await h.resolver.apply("prBranch", ["a.md"]);
+
+			expect(h.prCalls.map((c) => c.targetBranch)).toEqual(["main", "notes"]);
+		});
 	});
 });
 

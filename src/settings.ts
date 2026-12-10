@@ -7,6 +7,7 @@
  * — they live in SecretStore (see auth/secrets.ts).
  */
 
+import type { ParkedConflict } from "./sync/conflicts";
 import {
 	Notice,
 	PluginSettingTab,
@@ -73,6 +74,9 @@ export interface HalyardSyncSettings extends ScheduleOptions {
 	managedIgnoreClaims: Record<string, ManagedIgnoreClaim>;
 	/** Failed external writes that block automatic and manual sync until reviewed. */
 	externalWriteBlocks: Record<string, ExternalWriteBlock>;
+	/** The conflict branch whose commits the vault has not yet let go of; see
+	 * `ConflictResolver`. */
+	parkedConflict: ParkedConflict | null;
 	/** Username sent with a PAT on generic hosts. */
 	genericUsername: string;
 	/** Origin of a self-managed GitLab instance ("" = none). */
@@ -127,6 +131,7 @@ export function defaultSettings(isMobile: boolean): HalyardSyncSettings {
 		pluginPolicyMigrationPushPending: false,
 		managedIgnoreClaims: {},
 		externalWriteBlocks: {},
+		parkedConflict: null,
 		genericUsername: "oauth2",
 		gitlabSelfManagedBase: "",
 		giteaSelfManagedBase: "",

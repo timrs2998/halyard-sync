@@ -26,7 +26,7 @@ import { libgit2WasmBytes } from "./git/libgit2/wasm-binary";
 import { parseKeyFile } from "./git/gitcrypt";
 import { AsyncLock } from "./sync/async-lock";
 import { formatSyncCommitMessage } from "./sync/commit-message";
-import { ConflictResolver, generateDeviceName } from "./sync/conflicts";
+import { ConflictResolver, generateDeviceName, type ParkedConflict } from "./sync/conflicts";
 import { SyncOrchestrator, type OrchestratorEngine } from "./sync/orchestrator";
 import { SyncScheduler } from "./sync/scheduler";
 import {
@@ -72,6 +72,26 @@ function normalizeManagedIgnoreClaims(value: unknown): Record<string, ManagedIgn
 		if (patterns.length > 0) claims[ownerId] = { label: candidate.label, patterns: [...new Set(patterns)] };
 	}
 	return claims;
+}
+
+function normalizeParkedConflict(value: unknown): ParkedConflict | null {
+	if (value === null || typeof value !== "object") return null;
+	const raw = value as Record<string, unknown>;
+	if (
+		typeof raw.baseBranch !== "string" ||
+		typeof raw.conflictBranch !== "string" ||
+		!raw.conflictBranch.startsWith("sync-conflict/") ||
+		typeof raw.oid !== "string" ||
+		!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(raw.oid)
+	) {
+		return null;
+	}
+	return {
+		baseBranch: raw.baseBranch,
+		conflictBranch: raw.conflictBranch,
+		oid: raw.oid,
+		...(typeof raw.prUrl === "string" ? { prUrl: raw.prUrl } : {}),
+	};
 }
 
 function normalizeExternalWriteBlocks(value: unknown): Record<string, ExternalWriteBlock> {
@@ -197,6 +217,10 @@ export default class HalyardSyncPlugin extends Plugin {
 				stageAndCommit: async (message, patterns) => (await this.getEngine()).stageAndCommit(message, patterns),
 				remoteManagedPluginPolicyPatterns: async (branch) =>
 					(await this.getEngine()).remoteManagedPluginPolicyPatterns(branch),
+				localRef: async (branch) => (await this.getEngine()).localRef(branch),
+				remoteTrackingRef: async (branch) => (await this.getEngine()).remoteTrackingRef(branch),
+				isAncestor: async (ancestor, descendant) => (await this.getEngine()).isAncestor(ancestor, descendant),
+				listRemoteRef: async (branch) => (await this.getEngine()).listRemoteRef(branch),
 			},
 			provider: () => this.getProvider(),
 			getToken: () => this.getToken(),
@@ -211,6 +235,17 @@ export default class HalyardSyncPlugin extends Plugin {
 				}
 			},
 			pauseAutoSync,
+			parked: {
+				get: () => this.settings.parkedConflict,
+				set: async (value) => {
+					this.settings.parkedConflict = value;
+					try {
+						await this.settingsLock.run(() => this.persist());
+					} catch {
+						// Kept in memory; at worst a reload opens one more pull request.
+					}
+				},
+			},
 		});
 
 		this.orchestrator = new SyncOrchestrator({
@@ -416,6 +451,7 @@ export default class HalyardSyncPlugin extends Plugin {
 			pluginPolicyMigrationPushPending: normalizePluginPolicyPushPending(rest.pluginPolicyMigrationPushPending),
 			managedIgnoreClaims: normalizeManagedIgnoreClaims(rest.managedIgnoreClaims),
 			externalWriteBlocks: normalizeExternalWriteBlocks(rest.externalWriteBlocks),
+			parkedConflict: normalizeParkedConflict(rest.parkedConflict),
 		};
 	}
 

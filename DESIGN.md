@@ -176,7 +176,13 @@ pure-JS reimplementation:
   reset to the remote refuses to overwrite an edit made during conflict handling.
   The resolver commits that edit and pushes it to the same conflict branch, then
   retries (up to three times), rather than opening a new branch and pull request on
-  every sync.
+  every sync. If the reset still fails (a name the filesystem can't hold, an I/O
+  error), the vault keeps its commits and the next sync conflicts again. The
+  pushed branch is remembered in the plugin's data until a reset succeeds, and a
+  repeat conflict adds to it and its pull request instead of opening another. A
+  new branch is used once those commits have reached the remote, when the vault's
+  commits no longer build on them, or when the branch is gone from the server or
+  was moved there (a merged or closed pull request, an "update branch" button).
 - **Index stat cache:** status refreshes the index's cached stats
   (`GIT_STATUS_OPT_UPDATE_INDEX`), so an idle sync does not re-read every file. If
   another git client holds `index.lock`, status runs without the refresh, as git
