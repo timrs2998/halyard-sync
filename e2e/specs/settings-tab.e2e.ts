@@ -28,6 +28,18 @@ async function openSettingsTab(): Promise<void> {
 		timeout: 10_000,
 		timeoutMsg: "Halyard Sync's settings tab did not render its rows",
 	});
+	// What `afterEach` waits on, so that wait can't pass vacuously.
+	expect(await settingsModalOpen()).toBe(true);
+}
+
+/** Whether the settings modal is showing or still has a tab active. Read off
+ * the modal itself: on desktop it isn't drawn inside its own `containerEl`,
+ * so neither that nor a CSS selector on the main document works everywhere. */
+function settingsModalOpen(): Promise<boolean> {
+	return browser.executeObsidian(({ app }) => {
+		const setting = (app as unknown as { setting: { modalEl?: HTMLElement; activeTab?: unknown } }).setting;
+		return setting.modalEl?.isConnected === true || (setting.activeTab ?? null) !== null;
+	});
 }
 
 /**
@@ -49,9 +61,18 @@ function settingNames(): Promise<string[]> {
 
 describe("Halyard Sync's settings tab", function () {
 	afterEach(async function () {
-		await browser.executeObsidian(({ app }) => {
-			(app as unknown as { setting: { close(): void } }).setting.close();
-		});
+		// A `close()` can be ignored while the modal is still opening, which
+		// left this plugin's tab active for the next test. Keep closing until
+		// it is really gone.
+		await browser.waitUntil(
+			async () => {
+				await browser.executeObsidian(({ app }) => {
+					(app as unknown as { setting: { close(): void } }).setting.close();
+				});
+				return !(await settingsModalOpen());
+			},
+			{ timeout: 10_000, interval: 200, timeoutMsg: "The settings modal did not close" }
+		);
 	});
 
 	it("renders its declarative definitions", async function () {
@@ -119,20 +140,19 @@ describe("Halyard Sync's settings tab", function () {
 
 	it("exposes its settings to Obsidian's settings search", async function () {
 		// The whole reason for the declarative API: rows a user can find by
-		// typing, rather than only by scrolling this tab.
-		const searchable = await browser.executeObsidian(({ app }) => {
-			const tab = (app as unknown as { setting: { activeTab?: { settingItems?: unknown[] } } }).setting
-				.activeTab;
-			return Array.isArray(tab?.settingItems) ? tab.settingItems.length : 0;
-		});
-		expect(searchable).toBe(0);
-
+		// typing, rather than only by scrolling this tab. Read from this
+		// plugin's tab itself (the one whose rows `openSettingsTab` waited
+		// for), not whatever tab happened to be active before.
 		await openSettingsTab();
 		const indexed = await browser.executeObsidian(({ app }) => {
-			const tab = (app as unknown as { setting: { activeTab?: { settingItems?: unknown[] } } }).setting
-				.activeTab;
-			return Array.isArray(tab?.settingItems) ? tab.settingItems.length : 0;
+			const tab = (app as unknown as { setting: { activeTab?: { id?: string; settingItems?: unknown[] } } })
+				.setting.activeTab;
+			return {
+				ours: tab?.id === "halyard-sync",
+				count: Array.isArray(tab?.settingItems) ? tab.settingItems.length : 0,
+			};
 		});
-		expect(indexed).toBeGreaterThan(0);
+		expect(indexed.ours).toBe(true);
+		expect(indexed.count).toBeGreaterThan(0);
 	});
 });
