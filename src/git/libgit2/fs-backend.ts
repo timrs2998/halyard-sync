@@ -174,6 +174,9 @@ export interface VaultMirrorStat {
  */
 const YIELD_EVERY = 200;
 
+/** How many adapter `stat` calls `refresh()` and `flush()` keep in flight. */
+const STAT_BATCH = 16;
+
 function maybeYield(counter: { n: number }): Promise<void> {
 	counter.n += 1;
 	if (counter.n % YIELD_EVERY !== 0) return Promise.resolve();
@@ -290,6 +293,7 @@ export class VaultMirror {
 		if (parent === "" || this.entries.has(parent)) return;
 		this.ensureParents(parent);
 		this.entries.set(parent, { kind: "dir" });
+		this.newDirs.add(parent);
 	}
 
 	mkdir(path: string): void {
@@ -301,6 +305,7 @@ export class VaultMirror {
 		}
 		this.ensureParents(p);
 		this.entries.set(p, { kind: "dir" });
+		this.newDirs.add(p);
 	}
 
 	unlink(path: string): void {
@@ -319,6 +324,7 @@ export class VaultMirror {
 			throw new VaultMirrorError("ENOTEMPTY", "rmdir", path);
 		}
 		this.entries.delete(p);
+		this.newDirs.delete(p);
 	}
 
 	rename(oldPath: string, newPath: string): void {
@@ -330,6 +336,7 @@ export class VaultMirror {
 		this.entries.delete(from);
 		this.entries.set(to, entry.kind === "file" ? { ...entry, dirty: true } : entry);
 		if (entry.kind === "file") this.deletions.add(from);
+		else this.newDirs.add(to);
 	}
 
 	// Symlinks are unsupported vault-wide (same policy as fs-adapter.ts:
@@ -350,51 +357,176 @@ export class VaultMirror {
 	private readonly deletions = new Set<string>();
 
 	/**
-	 * Discards every in-memory entry (back to just the empty root), for a
-	 * caller that keeps one `VaultMirror` (and one mounted, already-live
-	 * WASM module) alive across many git operations spread over time — see
-	 * `src/git/engine.ts`'s `GitEngine`, which re-hydrates before every
-	 * working-tree scan (`getChangedFiles`) so direct Obsidian edits made
-	 * BETWEEN sync cycles (i.e. not through any git operation at all) are
-	 * seen. `hydrateAll` alone is not enough for that reuse pattern: it only
-	 * ever ADDS/overwrites entries from the adapter's current listing, so a
-	 * file deleted directly through Obsidian since the last hydrate would
-	 * never be removed from this in-memory map without an explicit reset
-	 * first. Safe to call between flushes (i.e. once nothing is dirty) —
-	 * calling it with unflushed dirty entries would silently drop them.
+	 * The adapter's stat for each file at the moment this mirror last read it
+	 * from, or wrote it to, the adapter. Two uses: `refresh()` skips re-reading
+	 * a file whose stat still matches, and `flush()` refuses to overwrite or
+	 * delete a vault file whose stat no longer matches, because that means
+	 * someone edited it after the mirror read it.
+	 */
+	private readonly baselines = new Map<string, AdapterBaseline>();
+
+	/** Directories created in the mirror since the last flush, which the
+	 * flush must create on the adapter even when nothing is written into
+	 * them (see `flush()`). */
+	private readonly newDirs = new Set<string>();
+
+	/** Vault paths (outside `.git/`) the most recent `flush()` wrote or
+	 * removed on the adapter, including one that failed part-way on an I/O
+	 * error. */
+	private flushTouched = new Set<string>();
+
+	/** See `flushTouched`. */
+	lastFlushTouched(): ReadonlySet<string> {
+		return this.flushTouched;
+	}
+
+	/**
+	 * Discards every in-memory entry (back to just the empty root). Calling it
+	 * with unflushed dirty entries silently drops them. `GitEngine` uses
+	 * `refresh()` instead, which has the same effect without re-reading
+	 * unchanged files.
 	 */
 	reset(): void {
 		this.entries.clear();
 		this.entries.set("", { kind: "dir" });
 		this.deletions.clear();
+		this.baselines.clear();
+		this.newDirs.clear();
 	}
 
 	/**
 	 * Recursively read `subtree` (default: the whole vault) out of
-	 * `adapter` into memory. This is the "populate" half of the IDBFS-style
-	 * `syncfs(populate=true, ...)` analogue — see the file header for why
-	 * this is eager rather than lazy/read-through.
+	 * `adapter` into memory, overwriting whatever the mirror holds for those
+	 * paths. Additive: a path the mirror holds that the adapter no longer has
+	 * stays. See the file header for why this is eager rather than
+	 * lazy/read-through.
 	 */
 	async hydrateAll(adapter: DataAdapterLike, subtree = ""): Promise<void> {
-		const root = this.normalize(subtree);
-		await this.hydrateDir(adapter, root, { n: 0 });
+		await this.load(adapter, this.normalize(subtree), false);
 	}
 
-	private async hydrateDir(
-		adapter: DataAdapterLike,
-		dir: string,
-		yieldCounter: { n: number }
-	): Promise<void> {
-		this.entries.set(dir, { kind: "dir" });
-		const adapterPath = dir === "" ? "/" : dir;
-		const listing = await adapter.list(adapterPath);
-		for (const folder of listing.folders) {
-			await this.hydrateDir(adapter, this.normalize(folder), yieldCounter);
+	/**
+	 * Bring `subtree` (default: the whole vault) up to date with `adapter`,
+	 * re-reading only files whose stat changed: the incremental equivalent of
+	 * `reset()` + `hydrateAll()`, and it leaves the same state.
+	 *
+	 * - Every file is `stat`ed on the adapter, so an edit that bypassed
+	 *   Obsidian (another app, a sync tool) is still seen.
+	 * - A clean file is kept only when its size, mtime and ctime all match
+	 *   the stat it was read with, and that mtime was already old when it
+	 *   was read. A file modified within `RACY_WINDOW_MS` of being read could
+	 *   be edited again inside the same mtime tick, at the same size, and
+	 *   look unchanged; such files are always re-read. This is git's own
+	 *   "racy clean" rule.
+	 * - Unflushed work is thrown away, as `reset()` did: dirty entries are
+	 *   re-read or dropped and pending deletions are forgotten. Callers rely
+	 *   on this to discard a git operation that failed before its flush.
+	 * - Paths the adapter no longer has are dropped.
+	 */
+	async refresh(adapter: DataAdapterLike, subtree = ""): Promise<RefreshResult> {
+		return this.load(adapter, this.normalize(subtree), true);
+	}
+
+	private async load(adapter: DataAdapterLike, root: string, refresh: boolean): Promise<RefreshResult> {
+		// Drop unflushed work before the first await, so a refresh that fails
+		// part-way (a locked file, a bridge error) cannot leave a refused git
+		// operation's writes or deletions behind for a later flush to persist.
+		if (refresh) this.dropUnflushed(root);
+		const counter = { n: 0 };
+		const seen = new Set<string>([root]);
+		const files: string[] = [];
+		const walk = async (dir: string): Promise<void> => {
+			if (this.entries.get(dir)?.kind !== "dir") this.entries.set(dir, { kind: "dir" });
+			this.newDirs.delete(dir);
+			seen.add(dir);
+			const listing = await adapter.list(dir === "" ? "/" : dir);
+			for (const folder of listing.folders) await walk(this.normalize(folder));
+			for (const file of listing.files) files.push(this.normalize(file));
+		};
+		await walk(root);
+
+		const result: RefreshResult = { read: 0, kept: 0, removed: 0 };
+		// Stats go out a few at a time: each is a bridge round trip on mobile.
+		for (let i = 0; i < files.length; i += STAT_BATCH) {
+			const batch = files.slice(i, i + STAT_BATCH);
+			// Taken before the stats, so "old enough to trust" errs towards
+			// re-reading.
+			const statTakenAt = Date.now();
+			const stats = await Promise.all(batch.map((f) => adapter.stat(f === "" ? "/" : f)));
+			for (let j = 0; j < batch.length; j++) {
+				const path = batch[j];
+				const st = stats[j];
+				if (st !== null && st.type !== "file") continue;
+				seen.add(path);
+				if (refresh && this.isUnchanged(path, st)) {
+					result.kept++;
+					continue;
+				}
+				// The stat was taken first, so an edit landing between the stat
+				// and the read leaves the baseline older than the content.
+				// `flush()` then sees a mismatch and refuses to overwrite: the
+				// safe direction.
+				let buf: ArrayBuffer;
+				try {
+					buf = await adapter.readBinary(path === "" ? "/" : path);
+				} catch (err) {
+					// Listed but gone by the time it was read: treat as absent.
+					if (st === null || !(await adapter.exists(path))) {
+						seen.delete(path);
+						continue;
+					}
+					throw err;
+				}
+				const data = new Uint8Array(buf);
+				this.entries.set(path, {
+					kind: "file",
+					data,
+					mtimeMs: st?.mtime ?? 0,
+					ctimeMs: st?.ctime ?? 0,
+					dirty: false,
+				});
+				this.baselines.set(path, baselineFrom(st, data, statTakenAt));
+				result.read++;
+				await maybeYield(counter);
+			}
+			await maybeYield(counter);
 		}
-		for (const file of listing.files) {
-			await this.hydrateFile(adapter, this.normalize(file));
-			await maybeYield(yieldCounter);
+
+		if (!refresh) return result;
+		for (const path of [...this.entries.keys()]) {
+			if (path === "" || seen.has(path) || !isWithin(path, root)) continue;
+			this.entries.delete(path);
+			result.removed++;
 		}
+		for (const path of [...this.baselines.keys()]) {
+			if (isWithin(path, root) && this.entries.get(path)?.kind !== "file") this.baselines.delete(path);
+		}
+		return result;
+	}
+
+	/** Forgets every unflushed write and deletion within `root`. A dropped
+	 * entry that still exists on the adapter is read again by `load()`. */
+	private dropUnflushed(root: string): void {
+		for (const d of [...this.deletions]) {
+			if (isWithin(d, root)) this.deletions.delete(d);
+		}
+		for (const d of [...this.newDirs]) {
+			if (isWithin(d, root)) this.newDirs.delete(d);
+		}
+		for (const [path, entry] of [...this.entries]) {
+			if (entry.kind === "file" && entry.dirty && isWithin(path, root)) this.entries.delete(path);
+		}
+	}
+
+	private isUnchanged(path: string, st: AdapterStatLike | null): boolean {
+		const entry = this.entries.get(path);
+		const base = this.baselines.get(path);
+		return entry?.kind === "file" &&
+			!entry.dirty &&
+			st !== null &&
+			base !== undefined &&
+			base.trusted &&
+			sameStat(base, st);
 	}
 
 	/** Read a single file out of `adapter` into memory (not marked dirty:
@@ -402,18 +534,17 @@ export class VaultMirror {
 	async hydrateFile(adapter: DataAdapterLike, path: string): Promise<void> {
 		const p = this.normalize(path);
 		const adapterPath = p === "" ? "/" : p;
-		const [buf, st] = await Promise.all([
-			adapter.readBinary(adapterPath),
-			adapter.stat(adapterPath),
-		]);
-		const stat: AdapterStatLike = st ?? { type: "file", ctime: 0, mtime: 0, size: buf.byteLength };
+		const statTakenAt = Date.now();
+		const st = await adapter.stat(adapterPath);
+		const data = new Uint8Array(await adapter.readBinary(adapterPath));
 		this.entries.set(p, {
 			kind: "file",
-			data: new Uint8Array(buf),
-			mtimeMs: stat.mtime,
-			ctimeMs: stat.ctime,
+			data,
+			mtimeMs: st?.mtime ?? 0,
+			ctimeMs: st?.ctime ?? 0,
 			dirty: false,
 		});
+		this.baselines.set(p, baselineFrom(st, data, statTakenAt));
 	}
 
 	/**
@@ -424,57 +555,225 @@ export class VaultMirror {
 	 * the working tree or `.git/` (checkout, commit, merge, fetch) and
 	 * before control returns to code that might read the vault through
 	 * Obsidian's normal (non-git) APIs.
+	 *
+	 * Before writing anything, every vault file (outside `.git/`) about to be
+	 * overwritten or deleted is checked against the adapter. If one changed
+	 * since the mirror read it, nothing is written and
+	 * `VaultMirrorExternalChangeError` is thrown: the git operation was
+	 * computed from content that is no longer current, and carrying it out
+	 * would destroy the newer edit. The caller decides what to discard.
+	 *
+	 * The check is deliberately not repeated before each write. A refusal
+	 * part-way would leave the working tree half-updated, and callers that
+	 * react to a refusal (re-committing the edit, re-cloning) would then
+	 * mistake the half-written files for the user's work. The window left
+	 * open is the flush itself, usually milliseconds.
+	 *
+	 * Writes go out in an order that keeps an I/O failure part-way
+	 * recoverable: objects, then the working tree, then the index, then refs
+	 * and the rest of `.git`. Until the last phase HEAD has not moved, so
+	 * working-tree files already written look like local edits identical to
+	 * the incoming ones, which the next sync commits and merges cleanly.
 	 */
 	async flush(adapter: DataAdapterLike): Promise<void> {
-		const yieldCounter = { n: 0 };
-		for (const path of this.deletions) {
-			const adapterPath = path === "" ? "/" : path;
-			try {
-				await adapter.remove(adapterPath);
-			} catch {
-				// Already gone, or was a directory (rename/unlink only ever
-				// tracks file deletions above) — best-effort, matches
-				// ObsidianFs's own tolerance of adapter quirks.
-			}
-			await maybeYield(yieldCounter);
-		}
-		this.deletions.clear();
+		this.flushTouched = new Set();
+		const changed = await this.findExternalChanges(adapter, this.guardedTargets());
+		if (changed.length > 0) throw new VaultMirrorExternalChangeError(changed);
 
+		const yieldCounter = { n: 0 };
 		// Directories first, INCLUDING ones with no files under them at all
 		// (e.g. `git_repository_init` creates empty `.git/objects/info` and
-		// `.git/objects/pack`) — a real bug found while wiring `GitEngine`'s
-		// getChangedFiles() re-hydration (see engine.ts's header comment on
-		// why it resets+re-hydrates the mirror every call): flushing only
-		// ever created a directory as an implicit side effect of writing a
-		// FILE into it, so a purely-empty directory was silently never
-		// persisted to the adapter at all — invisible on the very first
-		// hydrate-at-construction/flush-at-teardown lifecycle (nothing ever
-		// re-read the adapter afterwards), but fatal the moment a caller
-		// resets and re-hydrates the SAME mirror from the adapter later
-		// (`git_odb_open`'s "failed to load object database in
-		// '.../objects/'" once those directories silently didn't come back).
-		// `adapter.mkdir` is expected to be recursive (see `ObsidianFs`'s own
-		// doc comment: "DataAdapter.mkdir is recursive on all platforms"), so
-		// iteration order here doesn't need to be parent-before-child.
-		for (const [path, entry] of this.entries) {
-			if (entry.kind !== "dir" || path === "") continue;
-			if (!(await adapter.exists(path))) {
+		// `.git/objects/pack`). Flushing only ever created a directory as a
+		// side effect of writing a file into it, so an empty one never
+		// reached the adapter, and `git_odb_open` failed once the mirror was
+		// re-read from the adapter ("failed to load object database in
+		// '.../objects/'"). Only directories created since the last flush are
+		// visited: every other mirrored directory was read from the adapter,
+		// and checking each one costs a bridge round trip on every sync.
+		// `adapter.mkdir` is recursive on all platforms, so iteration order
+		// doesn't need to be parent-before-child.
+		for (const path of [...this.newDirs]) {
+			if (this.entries.get(path)?.kind === "dir" && !(await adapter.exists(path))) {
 				await adapter.mkdir(path);
 			}
+			this.newDirs.delete(path);
 			await maybeYield(yieldCounter);
 		}
 
-		for (const [path, entry] of this.entries) {
-			if (entry.kind !== "file" || !entry.dirty) continue;
-			const adapterPath = path === "" ? "/" : path;
-			const parent = parentOf(path);
-			if (parent !== "" && !(await adapter.exists(parent))) {
-				await adapter.mkdir(parent);
+		for (const phase of [FlushPhase.Objects, FlushPhase.WorkingTree, FlushPhase.Index, FlushPhase.Rest]) {
+			// Deletions before writes, so a case-only rename on a
+			// case-insensitive filesystem removes the old name before writing
+			// the new one.
+			for (const path of [...this.deletions]) {
+				if (flushPhaseOf(path) !== phase) continue;
+				if (phase === FlushPhase.WorkingTree) this.flushTouched.add(path);
+				try {
+					await adapter.remove(path === "" ? "/" : path);
+				} catch {
+					// Already gone, or was a directory (rename/unlink only ever
+					// tracks file deletions above) — best-effort, matches
+					// ObsidianFs's own tolerance of adapter quirks.
+				}
+				this.deletions.delete(path);
+				this.baselines.delete(path);
+				await maybeYield(yieldCounter);
 			}
-			await adapter.writeBinary(adapterPath, entry.data.slice().buffer);
-			entry.dirty = false;
-			await maybeYield(yieldCounter);
+			for (const [path, entry] of this.entries) {
+				if (entry.kind !== "file" || !entry.dirty || flushPhaseOf(path) !== phase) continue;
+				if (phase === FlushPhase.WorkingTree) this.flushTouched.add(path);
+				const adapterPath = path === "" ? "/" : path;
+				const parent = parentOf(path);
+				if (parent !== "" && !(await adapter.exists(parent))) {
+					await adapter.mkdir(parent);
+				}
+				await adapter.writeBinary(adapterPath, entry.data.slice().buffer);
+				entry.dirty = false;
+				// Adopt the adapter's stat for what was just written, so the next
+				// `refresh()` and `flush()` compare against the file as it is on
+				// disk. Never trusted: someone could rewrite it within the same
+				// mtime tick.
+				const st = await adapter.stat(adapterPath);
+				if (st !== null) {
+					entry.mtimeMs = st.mtime;
+					entry.ctimeMs = st.ctime;
+				}
+				this.baselines.set(path, baselineFrom(st, entry.data, null));
+				await maybeYield(yieldCounter);
+			}
 		}
+	}
+
+	/** Vault files (outside `.git/`) the next flush would overwrite or delete. */
+	private guardedTargets(): string[] {
+		const targets: string[] = [];
+		for (const [path, entry] of this.entries) {
+			if (entry.kind === "file" && entry.dirty && !isGitInternal(path)) targets.push(path);
+		}
+		for (const path of this.deletions) {
+			if (!isGitInternal(path)) targets.push(path);
+		}
+		return targets;
+	}
+
+	/** The `targets` whose adapter file differs from what the mirror last
+	 * read or wrote there. */
+	private async findExternalChanges(adapter: DataAdapterLike, targets: string[]): Promise<string[]> {
+		// On a case- or normalization-insensitive filesystem, a rename that
+		// only changes case writes a path the adapter already reports under
+		// the old name, which is deleted in the same flush. That file is the
+		// one the mirror read, so its baseline is the one to compare with.
+		const deletedByFold = new Map<string, string>();
+		for (const d of this.deletions) deletedByFold.set(foldPath(d), d);
+
+		const changed: string[] = [];
+		for (let i = 0; i < targets.length; i += STAT_BATCH) {
+			const batch = targets.slice(i, i + STAT_BATCH);
+			const stats = await Promise.all(batch.map((p) => adapter.stat(p)));
+			for (let j = 0; j < batch.length; j++) {
+				const path = batch[j];
+				const st = stats[j];
+				// Nothing there to lose: the file is gone, or a folder now sits
+				// at the path and the write itself will fail.
+				if (st === null || st.type !== "file") continue;
+				let base = this.baselines.get(path);
+				if (base === undefined) {
+					const alias = deletedByFold.get(foldPath(path));
+					if (alias !== undefined && alias !== path) base = this.baselines.get(alias);
+				}
+				if (base === undefined || !sameStat(base, st)) {
+					changed.push(path);
+				} else if (!base.trusted) {
+					// A same-size rewrite inside one mtime tick keeps the stat;
+					// only the bytes can tell.
+					const now = new Uint8Array(await adapter.readBinary(path));
+					if (!bytesEqual(now, base.data)) changed.push(path);
+				}
+			}
+		}
+		return changed;
+	}
+}
+
+/** The adapter state a mirror entry is based on; see `VaultMirror.baselines`. */
+interface AdapterBaseline {
+	mtime: number;
+	ctime: number;
+	size: number;
+	/** The mtime was old enough at read time that a same-size edit could not
+	 * hide behind it. See `RACY_WINDOW_MS`. */
+	trusted: boolean;
+	/** The bytes read or written, kept only while `trusted` is false so the
+	 * flush guard can compare content when the stat proves nothing. This is
+	 * the entry's own buffer, not a copy: the mirror replaces an entry's
+	 * buffer on write rather than mutating it. */
+	data: Uint8Array | null;
+}
+
+export interface RefreshResult {
+	read: number;
+	kept: number;
+	removed: number;
+}
+
+/**
+ * How old a file's mtime must be, when it is read, before an unchanged stat
+ * is taken to mean unchanged content. Filesystems store mtime at up to 2 s
+ * resolution (FAT/exFAT, and 1 s on some Android storage), so a file edited
+ * twice within one tick at the same size keeps its stat. Trusting only stats
+ * at least this old rules that out.
+ */
+const RACY_WINDOW_MS = 3000;
+
+function baselineFrom(st: AdapterStatLike | null, data: Uint8Array, statTakenAt: number | null): AdapterBaseline {
+	if (st === null) return { mtime: 0, ctime: 0, size: data.byteLength, trusted: false, data };
+	const trusted = statTakenAt !== null && st.mtime > 0 && statTakenAt - st.mtime >= RACY_WINDOW_MS;
+	return { mtime: st.mtime, ctime: st.ctime, size: st.size, trusted, data: trusted ? null : data };
+}
+
+function sameStat(base: AdapterBaseline, st: AdapterStatLike): boolean {
+	return base.mtime === st.mtime && base.ctime === st.ctime && base.size === st.size;
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array | null): boolean {
+	if (b === null || a.byteLength !== b.byteLength) return false;
+	for (let i = 0; i < a.byteLength; i++) if (a[i] !== b[i]) return false;
+	return true;
+}
+
+function foldPath(path: string): string {
+	return path.normalize("NFC").toLowerCase();
+}
+
+function isGitInternal(path: string): boolean {
+	return path === ".git" || path.startsWith(".git/");
+}
+
+function isWithin(path: string, root: string): boolean {
+	return root === "" || path === root || path.startsWith(`${root}/`);
+}
+
+const FlushPhase = { Objects: 0, WorkingTree: 1, Index: 2, Rest: 3 } as const;
+type FlushPhase = (typeof FlushPhase)[keyof typeof FlushPhase];
+
+function flushPhaseOf(path: string): FlushPhase {
+	if (!isGitInternal(path)) return FlushPhase.WorkingTree;
+	if (path.startsWith(".git/objects/")) return FlushPhase.Objects;
+	if (path === ".git/index") return FlushPhase.Index;
+	return FlushPhase.Rest;
+}
+
+/**
+ * `VaultMirror.flush()` found vault files that changed on the adapter after
+ * the mirror read them, and wrote nothing. The paths are vault-relative.
+ */
+export class VaultMirrorExternalChangeError extends Error {
+	constructor(readonly paths: string[]) {
+		super(
+			`${paths.length === 1 ? "A file" : `${paths.length} files`} changed while syncing ` +
+				`(${paths.slice(0, 5).join(", ")}${paths.length > 5 ? ", …" : ""}). ` +
+				"Nothing was overwritten; the next sync will include the change."
+		);
+		this.name = "VaultMirrorExternalChangeError";
 	}
 }
 
@@ -615,6 +914,53 @@ export interface FsNode {
 	node_ops: FsOpTable;
 	stream_ops: FsOpTable;
 	mirrorPath?: string;
+	/** Set by FS: the mount this node belongs to, and the next node in the
+	 * same `FS.nameTable` hash bucket. Read only by `evictStaleFsNodes`. */
+	mount?: unknown;
+	name_next?: FsNode | null;
+}
+
+/** The part of Emscripten's FS name cache `evictStaleFsNodes` needs. */
+export interface FsNameCache {
+	nameTable: Array<FsNode | null | undefined> | null;
+	hashRemoveNode(node: FsNode): void;
+	isDir(mode: number): boolean;
+}
+
+/**
+ * Drops FS's cached nodes for paths `mirror` no longer holds (or holds as the
+ * other kind), and returns how many it dropped. Call it after anything
+ * removes entries from the mirror without going through FS, such as
+ * `VaultMirror.refresh()`.
+ *
+ * FS resolves every path component through its `nameTable` cache first and
+ * asks the backend only on a miss, so a cached node outlives the mirror
+ * entry it stood for. A stale directory node is the dangerous one: `mkdir`
+ * of that path then fails with EEXIST while `stat` says ENOENT, which
+ * libgit2 reports as "cannot access component in path". That happens when a
+ * folder deleted outside git is recreated by a checkout, or when a failed
+ * clone's `.git` is discarded and the clone is retried. Evicting only
+ * removes nodes from the cache: an open stream keeps its node, and every op
+ * on it resolves through `mirrorPath`.
+ */
+export function evictStaleFsNodes(fs: FsNameCache, mirror: VaultMirror, mount: unknown): number {
+	const table = fs.nameTable;
+	// Not an array means this build renamed or dropped FS's internals; skip
+	// eviction rather than fail every refresh.
+	if (!Array.isArray(table)) return 0;
+	const stale: FsNode[] = [];
+	for (const head of table) {
+		for (let node = head ?? null; node !== null; node = node.name_next ?? null) {
+			if (node.mount !== mount) continue;
+			const path = node.mirrorPath;
+			if (path === undefined || path === "") continue;
+			if (!mirror.has(path) || mirror.stat(path).isDirectory !== fs.isDir(node.mode)) {
+				stale.push(node);
+			}
+		}
+	}
+	for (const node of stale) fs.hashRemoveNode(node);
+	return stale.length;
 }
 
 /** Genuine POSIX `st_mode` file-type bits (`S_IFDIR`/`S_IFREG`/`S_IFLNK`) —

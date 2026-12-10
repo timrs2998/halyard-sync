@@ -44,6 +44,9 @@ export interface NativeFs {
 	unlink(path: string): void;
 	stat(path: string): unknown;
 	readlink(path: string): unknown;
+	/** FS's path-component cache; see `fs-backend.ts`'s `evictStaleFsNodes`. */
+	nameTable: Array<FsNode | null | undefined> | null;
+	hashRemoveNode(node: FsNode): void;
 }
 
 /** What `native/transport_shim.c` expects back from a dispatched request. */

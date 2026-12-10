@@ -24,8 +24,10 @@ import type { RequestUrlLike } from "../src/git/http-client";
 import type { GitCryptKeyMaterial } from "../src/auth/secrets";
 import { startGitHttpBackend } from "./libgit2/helpers/git-http-backend";
 import { MockAdapter } from "./helpers/mock-adapter";
+import { VaultMirrorExternalChangeError } from "../src/git/libgit2/fs-backend";
 import { loadModuleFactory } from "./libgit2/helpers/test-module";
 import { upsertManagedPluginPolicyBlock } from "../src/sync/plugin-policy";
+import { ConflictResolver } from "../src/sync/conflicts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MODULE_JS = join(__dirname, "..", "src", "git", "libgit2", "build", "dist", "halyard-libgit2.js");
@@ -414,7 +416,7 @@ function pushPluginPolicy(seedDir: string, bareDir: string): string {
 	return git(["rev-parse", "main"], seedDir);
 }
 
-describe.skipIf(factory === null)("GitEngine merge conflicts (real divergent history over real HTTP)", () => {
+describe.skipIf(factory === null)("GitEngine merge conflicts (real divergent history over real HTTP)", { timeout: 30_000 }, () => {
 	it("preserves local policy files across remote untracking without conflicting or restoring unrelated deletions", async () => {
 		const { server, seedDir, bareDir } = await setupSharedRemote("unrelated.md");
 		try {
@@ -468,6 +470,45 @@ describe.skipIf(factory === null)("GitEngine merge conflicts (real divergent his
 			expect(new Uint8Array(await adapter.readBinary(".obsidian/community-plugins.json"))).toEqual(localCommunityBytes);
 			expect(await adapter.exists(".obsidian/plugins/absent")).toBe(false);
 			expect(await adapter.exists("unrelated.md")).toBe(false);
+
+			await engine.close();
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("restores local policy files when a merge's flush fails part-way", async () => {
+		const { server, seedDir, bareDir } = await setupSharedRemote("unrelated.md");
+		try {
+			writePluginFixtures(seedDir);
+			git(["push", bareDir, "main"], seedDir);
+
+			const adapter = new MockAdapter();
+			const engine = await makeEngine(adapter, makeRealRequestUrl());
+			await engine.clone({ url: server.url });
+			const localSettingsBytes = new Uint8Array([21, 0, 22, 254]);
+			await adapter.writeBinary(".obsidian/plugins/settings/data.json", localSettingsBytes.buffer);
+
+			pushPluginPolicy(seedDir, bareDir);
+			pushRemoteChange(seedDir, bareDir, "unrelated.md", "remote\n", "remote edit");
+			await engine.fetch("main");
+			const patterns = await engine.remoteManagedPluginPolicyPatterns("main");
+			expect(await engine.stageAndCommit("nothing to commit", patterns)).toBeNull();
+			const head = await engine.localRef("main");
+
+			// The checkout deletes the now-untracked local data.json first, then
+			// the disk fills up before the note is written.
+			const writeBinary = adapter.writeBinary.bind(adapter);
+			adapter.writeBinary = async (path: string, data: ArrayBuffer) => {
+				if (path === "unrelated.md") throw new Error("disk full");
+				return writeBinary(path, data);
+			};
+			await expect(engine.mergeUpstream("main")).rejects.toThrow(/disk full/);
+			adapter.writeBinary = writeBinary;
+
+			expect(new Uint8Array(await adapter.readBinary(".obsidian/plugins/settings/data.json"))).toEqual(localSettingsBytes);
+			expect(await adapter.read("unrelated.md")).toBe("base\n");
+			expect(await engine.localRef("main")).toBe(head);
 
 			await engine.close();
 		} finally {
@@ -854,5 +895,302 @@ describe.skipIf(factory === null)("GitEngine.testConnection (real HTTP, no repos
 		// Port 1 is reserved and never listening.
 		await expect(engine.testConnection("http://127.0.0.1:1/nope.git")).rejects.toThrow();
 		await engine.close();
+	});
+});
+
+/** Each stage-0 entry's path with its size and mtime (ms), from a version 2
+ * or 3 `.git/index`. Only what the stat-cache test below needs. */
+function readIndexStats(buf: Uint8Array): Map<string, { size: number; mtimeMs: number }> {
+	const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+	expect(view.getUint32(0)).toBe(0x44495243); // "DIRC"
+	const version = view.getUint32(4);
+	expect([2, 3]).toContain(version);
+	const out = new Map<string, { size: number; mtimeMs: number }>();
+	let pos = 12;
+	for (let i = 0; i < view.getUint32(8); i++) {
+		const flags = view.getUint16(pos + 60);
+		const nameStart = pos + 62 + (version === 3 && (flags & 0x4000) !== 0 ? 2 : 0);
+		const nameEnd = buf.indexOf(0, nameStart);
+		out.set(new TextDecoder().decode(buf.subarray(nameStart, nameEnd)), {
+			mtimeMs: view.getUint32(pos + 8) * 1000 + Math.floor(view.getUint32(pos + 12) / 1e6),
+			size: view.getUint32(pos + 36),
+		});
+		// Entries are NUL-padded to a multiple of 8 bytes.
+		pos += Math.floor((nameEnd - pos + 8) / 8) * 8;
+	}
+	return out;
+}
+
+describe.skipIf(factory === null)("GitEngine never overwrites a vault edit it has not read", { timeout: 30_000 }, () => {
+	it("refuses a fast-forward that would overwrite a note edited after the change scan, then conflicts on the next sync", async () => {
+		const { server, seedDir, bareDir, baseOid } = await setupSharedRemote("shared.md");
+		try {
+			const adapter = new MockAdapter();
+			const engine = await makeEngine(adapter, makeRealRequestUrl());
+			await engine.clone({ url: server.url });
+			expect(await engine.stageAndCommit("idle")).toBeNull();
+
+			pushRemoteChange(seedDir, bareDir, "shared.md", "remote change\n", "remote change");
+			await engine.fetch("main");
+			expect(await engine.stageAndCommit("sync")).toBeNull();
+			// The user types between the change scan and the merge.
+			await adapter.write("shared.md", "typed during sync\n");
+
+			await expect(engine.mergeUpstream("main")).rejects.toBeInstanceOf(VaultMirrorExternalChangeError);
+			expect(await adapter.read("shared.md")).toBe("typed during sync\n");
+			expect(await engine.localRef("main")).toBe(baseOid);
+
+			// The next sync sees the edit, commits it, and reports a real conflict.
+			expect(await engine.stageAndCommit("sync")).not.toBeNull();
+			expect((await engine.mergeUpstream("main")).kind).toBe("conflict");
+			expect(await adapter.read("shared.md")).toBe("typed during sync\n");
+
+			await engine.close();
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("a clone whose flush fails part-way leaves no .git behind", async () => {
+		const { server } = await setupSharedRemote("shared.md");
+		try {
+			const adapter = new MockAdapter();
+			const engine = await makeEngine(adapter, makeRealRequestUrl());
+			const writeBinary = adapter.writeBinary.bind(adapter);
+			adapter.writeBinary = async (path: string, data: ArrayBuffer) => {
+				if (path === "shared.md") throw new Error("disk full");
+				return writeBinary(path, data);
+			};
+			await expect(engine.clone({ url: server.url })).rejects.toThrow(/disk full/);
+			adapter.writeBinary = writeBinary;
+
+			expect(await adapter.exists(".git")).toBe(false);
+			await engine.clone({ url: server.url });
+			expect(await adapter.read("shared.md")).toBe("base\n");
+
+			await engine.close();
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("a reset that fails before its flush leaves nothing for the next fetch to persist", async () => {
+		const { server, seedDir, bareDir, baseOid } = await setupSharedRemote("shared.md");
+		try {
+			const adapter = new MockAdapter();
+			const engine = await makeEngine(adapter, makeRealRequestUrl());
+			await engine.clone({ url: server.url });
+			await adapter.write("shared.md", "local\n");
+			expect(await engine.stageAndCommit("local")).not.toBeNull();
+			const localOid = await engine.localRef("main");
+			expect(localOid).not.toBe(baseOid);
+
+			pushRemoteChange(seedDir, bareDir, "other.md", "remote\n", "remote");
+			await engine.fetch("main");
+			const repo = (engine as unknown as { repo: { checkout: (...args: unknown[]) => Promise<void> } }).repo;
+			const checkout = repo.checkout.bind(repo);
+			repo.checkout = async () => {
+				throw new Error("checkout failed");
+			};
+			await expect(engine.hardResetToRemote("main")).rejects.toThrow(/checkout failed/);
+			repo.checkout = checkout;
+
+			await engine.fetch("main");
+			expect(await adapter.read(".git/refs/heads/main")).toBe(`${localOid}\n`);
+			expect(await engine.localRef("main")).toBe(localOid);
+
+			await engine.close();
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("pushes a conflict branch under its own name and parks edits made during the reset on it", async () => {
+		const { server, seedDir, bareDir } = await setupSharedRemote("shared.md");
+		try {
+			git(["config", "http.receivepack", "true"], bareDir);
+			const adapter = new MockAdapter();
+			const engine = await makeEngine(adapter, makeRealRequestUrl());
+			await engine.clone({ url: server.url });
+			await adapter.write("shared.md", "local\n");
+			expect(await engine.stageAndCommit("local")).not.toBeNull();
+			const remoteOid = pushRemoteChange(seedDir, bareDir, "shared.md", "remote\n", "remote");
+			await engine.fetch("main");
+			expect((await engine.mergeUpstream("main")).kind).toBe("conflict");
+
+			const prCalls: string[] = [];
+			const resolver = new ConflictResolver({
+				engine: {
+					push: (o) => engine.push(o),
+					fetch: (b) => engine.fetch(b),
+					hardResetToRemote: (b, o) => engine.hardResetToRemote(b, o),
+					stageAndCommit: (m, p) => engine.stageAndCommit(m, p),
+					remoteManagedPluginPolicyPatterns: (b) => engine.remoteManagedPluginPolicyPatterns(b),
+				},
+				provider: () => ({
+					createPullRequest: async (params) => {
+						prCalls.push(params.sourceBranch);
+						// The user keeps typing while the pull request is opened.
+						await adapter.write("shared.md", "local, then typed meanwhile\n");
+						return { url: "https://example.com/pr/1" };
+					},
+				}),
+				getToken: async () => "tok",
+				branch: () => "main",
+				deviceName: () => "dev",
+				platform: "desktop",
+				repoPath: () => "owner/repo",
+				pauseAutoSync: () => {},
+			});
+			const result = await resolver.apply("prBranch", ["shared.md"]);
+			expect(result.kind).toBe("resolved");
+
+			const refs = git(["for-each-ref", "--format=%(refname)"], bareDir).split("\n");
+			const conflictRefs = refs.filter((r) => r.includes("sync-conflict"));
+			expect(conflictRefs).toHaveLength(1);
+			expect(conflictRefs[0]).toBe(`refs/heads/${prCalls[0]}`);
+			const parked = conflictRefs[0];
+			// One branch: the edit is parked on top of the local commit.
+			expect(git(["show", `${parked}:shared.md`], bareDir)).toBe("local, then typed meanwhile");
+			expect(git(["show", `${parked}~1:shared.md`], bareDir)).toBe("local");
+			expect(await engine.localRef("main")).toBe(remoteOid);
+			expect(await adapter.read("shared.md")).toBe("remote\n");
+
+			await engine.close();
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("hardResetToRemote keeps an unsynced edit unless asked to discard it", async () => {
+		const { server, seedDir, bareDir } = await setupSharedRemote("shared.md");
+		try {
+			const adapter = new MockAdapter();
+			const engine = await makeEngine(adapter, makeRealRequestUrl());
+			await engine.clone({ url: server.url });
+			expect(await engine.stageAndCommit("idle")).toBeNull();
+
+			const remoteOid = pushRemoteChange(seedDir, bareDir, "shared.md", "remote change\n", "remote change");
+			await engine.fetch("main");
+			await adapter.write("shared.md", "never synced\n");
+
+			await expect(engine.hardResetToRemote("main")).rejects.toBeInstanceOf(VaultMirrorExternalChangeError);
+			expect(await adapter.read("shared.md")).toBe("never synced\n");
+
+			expect(await engine.hardResetToRemote("main", { discardUnsyncedEdits: true })).toBe(remoteOid);
+			expect(await adapter.read("shared.md")).toBe("remote change\n");
+			expect(await engine.getChangedFiles()).toEqual([]);
+
+			await engine.close();
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("recreates a folder deleted outside git when a merge brings a file back into it", async () => {
+		const { server, seedDir, bareDir } = await setupSharedRemote("other.md");
+		try {
+			mkdirSync(join(seedDir, "dir"));
+			writeFileSync(join(seedDir, "dir", "a.md"), "a\n");
+			git(["add", "."], seedDir);
+			git(["-c", "user.email=seed@test", "-c", "user.name=Seed", "commit", "-m", "dir"], seedDir);
+			git(["push", bareDir, "main"], seedDir);
+
+			const adapter = new MockAdapter();
+			const engine = await makeEngine(adapter, makeRealRequestUrl());
+			await engine.clone({ url: server.url });
+			// A status walks the folder, so FS caches a node for it.
+			expect(await engine.getChangedFiles()).toEqual([]);
+
+			await adapter.rmdir("dir", true);
+			expect(await engine.stageAndCommit("delete dir")).not.toBeNull();
+			pushRemoteChange(seedDir, bareDir, "dir/b.md", "b\n", "add b");
+			await engine.fetch("main");
+
+			expect((await engine.mergeUpstream("main")).kind).toBe("merged");
+			expect(await adapter.read("dir/b.md")).toBe("b\n");
+			expect(await adapter.exists("dir/a.md")).toBe(false);
+
+			await engine.close();
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("a clone that fails partway can be retried on the same engine", async () => {
+		const { server } = await setupSharedRemote("shared.md");
+		try {
+			let failing = true;
+			const realRequestUrl = makeRealRequestUrl();
+			const flaky: RequestUrlLike = async (param) => {
+				if (failing) throw new Error("simulated network failure");
+				return realRequestUrl(param);
+			};
+			const adapter = new MockAdapter();
+			const engine = await makeEngine(adapter, flaky);
+
+			await expect(engine.clone({ url: server.url })).rejects.toThrow(/simulated network failure/);
+			expect(await adapter.exists(".git")).toBe(false);
+
+			failing = false;
+			await engine.clone({ url: server.url });
+			expect(await adapter.read("shared.md")).toBe("base\n");
+			expect(await engine.currentBranch()).toBe("main");
+			expect(await engine.getChangedFiles()).toEqual([]);
+
+			await engine.close();
+		} finally {
+			await server.close();
+		}
+	});
+});
+
+describe.skipIf(factory === null)("GitEngine keeps the index stat cache current", { timeout: 30_000 }, () => {
+	it("records fresh stats for clean files during status, so an idle sync reads and writes nothing", async () => {
+		const { server, seedDir, bareDir } = await setupSharedRemote("one.md");
+		try {
+			writeFileSync(join(seedDir, "two.md"), "two\n");
+			mkdirSync(join(seedDir, "sub"));
+			writeFileSync(join(seedDir, "sub", "three.md"), "three\n");
+			git(["add", "."], seedDir);
+			git(["-c", "user.email=seed@test", "-c", "user.name=Seed", "commit", "-m", "more"], seedDir);
+			git(["push", bareDir, "main"], seedDir);
+
+			const adapter = new MockAdapter();
+			const engine = await makeEngine(adapter, makeRealRequestUrl());
+			await engine.clone({ url: server.url });
+
+			// Checkout recorded the mirror's write times, which the adapter
+			// never reports. One status fixes that for every clean file.
+			expect(await engine.getChangedFiles()).toEqual([]);
+			const index = readIndexStats(new Uint8Array(await adapter.readBinary(".git/index")));
+			expect([...index.keys()].sort()).toEqual(["one.md", "sub/three.md", "two.md"]);
+			for (const [path, entry] of index) {
+				const st = await adapter.stat(path);
+				expect({ path, ...entry }).toEqual({ path, size: st!.size, mtimeMs: st!.mtime });
+			}
+
+			// The index was just written, so the next refresh re-reads it once.
+			// After that an unchanged vault costs stats only.
+			expect(await engine.getChangedFiles()).toEqual([]);
+			const reads: string[] = [];
+			const readBinary = adapter.readBinary.bind(adapter);
+			adapter.readBinary = async (path: string) => {
+				reads.push(path);
+				return readBinary(path);
+			};
+			adapter.log.length = 0;
+			expect(await engine.stageAndCommit("idle")).toBeNull();
+			expect(reads).toEqual([]);
+			expect(adapter.log).toEqual([]);
+
+			// A same-size edit is still a change.
+			await adapter.write("two.md", "TWO\n");
+			expect(await engine.getChangedFiles()).toEqual([{ path: "two.md", status: "modified" }]);
+
+			await engine.close();
+		} finally {
+			await server.close();
+		}
 	});
 });

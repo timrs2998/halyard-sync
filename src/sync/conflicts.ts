@@ -8,6 +8,8 @@
  */
 
 import type { ForgeProvider } from "../auth/providers";
+import { VaultMirrorExternalChangeError } from "../git/libgit2/fs-backend";
+import { formatSyncCommitMessage } from "./commit-message";
 
 export type ConflictStrategyName = "prBranch" | "discardLocal" | "keepLocal";
 
@@ -67,8 +69,15 @@ export function generateDeviceName(
 export interface ConflictEngine {
 	push(options?: { ref?: string; remoteRef?: string; force?: boolean }): Promise<unknown>;
 	fetch(branch: string): Promise<unknown>;
-	hardResetToRemote(branch: string): Promise<string>;
+	hardResetToRemote(branch: string, opts?: { discardUnsyncedEdits?: boolean }): Promise<string>;
+	/** Commits whatever changed since the last commit; see `prBranch`. */
+	stageAndCommit?(message: string, additionalIgnorePatterns?: readonly string[]): Promise<string | null>;
+	remoteManagedPluginPolicyPatterns?(branch: string): Promise<string[]>;
 }
+
+/** How many times `prBranch` parks edits made during conflict handling on
+ * the same branch before giving up and leaving the sync in error. */
+const MAX_PARK_ATTEMPTS = 3;
 
 export type ConflictResult =
 	| {
@@ -89,6 +98,8 @@ export interface ConflictResolverOptions {
 	getToken: () => Promise<string | null>;
 	branch: () => string;
 	deviceName: () => string;
+	/** For the commit message of edits parked during conflict handling. */
+	platform?: string;
 	repoPath: () => string;
 	/** keepLocal pauses auto-sync via this hook. */
 	pauseAutoSync: () => void;
@@ -119,7 +130,7 @@ export class ConflictResolver {
 				// may have taken time to decide while the modal was open.
 				const branch = this.opts.branch();
 				await this.opts.engine.fetch(branch);
-				await this.opts.engine.hardResetToRemote(branch);
+				await this.opts.engine.hardResetToRemote(branch, { discardUnsyncedEdits: true });
 				return {
 					kind: "resolved",
 					message: "Local changes discarded — the vault now matches the remote.",
@@ -147,7 +158,8 @@ export class ConflictResolver {
 		// error state with the vault untouched.
 		await this.opts.engine.push({
 			ref: branch,
-			remoteRef: `refs/heads/${conflictBranch}`,
+			// A bare branch name: the engine builds `refs/heads/...` itself.
+			remoteRef: conflictBranch,
 		});
 
 		let prUrl: string | undefined;
@@ -189,7 +201,7 @@ export class ConflictResolver {
 		// remote. Local work is safe on the remote branch regardless of
 		// whether the PR was created.
 		await this.opts.engine.fetch(branch);
-		await this.opts.engine.hardResetToRemote(branch);
+		await this.resetAfterParking(branch, conflictBranch, device);
 
 		if (prUrl !== undefined) {
 			return {
@@ -210,5 +222,36 @@ export class ConflictResolver {
 			branch: conflictBranch,
 			degraded: true,
 		};
+	}
+
+	/**
+	 * Resets the vault to the remote once its commits are on `conflictBranch`.
+	 * The reset refuses to overwrite an edit made after the sync read the
+	 * vault (most often the user still typing in the conflicted note). Such
+	 * an edit is on no branch yet, so it is committed and pushed to the same
+	 * conflict branch and the reset is tried again. Without this, every sync
+	 * while the user kept typing would park another branch and open another
+	 * pull request.
+	 */
+	private async resetAfterParking(branch: string, conflictBranch: string, device: string): Promise<void> {
+		const engine = this.opts.engine;
+		for (let attempt = 1; ; attempt++) {
+			try {
+				await engine.hardResetToRemote(branch);
+				return;
+			} catch (err) {
+				if (
+					!(err instanceof VaultMirrorExternalChangeError) ||
+					attempt >= MAX_PARK_ATTEMPTS ||
+					engine.stageAndCommit === undefined
+				) {
+					throw err;
+				}
+				const patterns = (await engine.remoteManagedPluginPolicyPatterns?.(branch)) ?? [];
+				const when = (this.opts.now ?? (() => new Date()))().toISOString();
+				await engine.stageAndCommit(formatSyncCommitMessage(when, this.opts.platform ?? "unknown", device), patterns);
+				await engine.push({ ref: branch, remoteRef: conflictBranch });
+			}
+		}
 	}
 }

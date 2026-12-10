@@ -76,7 +76,7 @@ files linked from the same objects:
   `e2e/specs/libgit2-loader.e2e.ts` guards this by asserting the engine builds
   with no `.wasm` on disk.
 - Read [`src/git/libgit2/README.md`](src/git/libgit2/README.md) before touching
-  `fs-backend.ts`. It lists four real bugs that are easy to reintroduce.
+  `fs-backend.ts`. It lists five real bugs that are easy to reintroduce.
 
 ## Testing philosophy
 

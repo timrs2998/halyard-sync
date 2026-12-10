@@ -6,6 +6,7 @@ import {
 	generateDeviceName,
 	type ConflictResolverOptions,
 } from "../src/sync/conflicts";
+import { VaultMirrorExternalChangeError } from "../src/git/libgit2/fs-backend";
 
 const WHEN = new Date(2026, 6, 19, 14, 23, 5); // 2026-07-19 14:23:05 local
 
@@ -114,7 +115,7 @@ describe("ConflictResolver prBranch", () => {
 		expect(h.pushes).toEqual([
 			{
 				ref: "main",
-				remoteRef: "refs/heads/sync-conflict/desktop-a1b2-20260719-142305",
+				remoteRef: "sync-conflict/desktop-a1b2-20260719-142305",
 			},
 		]);
 		expect(h.prCalls).toEqual([
@@ -176,6 +177,44 @@ describe("ConflictResolver prBranch", () => {
 		);
 		expect(h.fetches).toHaveLength(0); // never even reached the fetch
 		expect(h.resets).toHaveLength(0); // never lose local commits
+	});
+
+	it("parks edits made during conflict handling on the same branch instead of opening another", async () => {
+		const h = makeResolver();
+		const commits: string[] = [];
+		let refusals = 1;
+		const engine = (h.resolver as unknown as { opts: ConflictResolverOptions }).opts.engine;
+		const reset = engine.hardResetToRemote.bind(engine);
+		engine.hardResetToRemote = async (branch, opts) => {
+			if (refusals-- > 0) throw new VaultMirrorExternalChangeError(["a.md"]);
+			return reset(branch, opts);
+		};
+		engine.stageAndCommit = async (message) => {
+			commits.push(message);
+			return "later-oid";
+		};
+
+		const result = await h.resolver.apply("prBranch", ["a.md"]);
+
+		expect(result.kind).toBe("resolved");
+		expect(commits).toHaveLength(1);
+		const branch = "sync-conflict/desktop-a1b2-20260719-142305";
+		expect(h.pushes.map((p) => p.remoteRef)).toEqual([branch, branch]);
+		expect(h.prCalls).toHaveLength(1);
+		expect(h.resets).toEqual(["main"]);
+	});
+
+	it("gives up after a bounded number of refused resets", async () => {
+		const h = makeResolver();
+		const engine = (h.resolver as unknown as { opts: ConflictResolverOptions }).opts.engine;
+		engine.hardResetToRemote = async () => {
+			throw new VaultMirrorExternalChangeError(["a.md"]);
+		};
+		engine.stageAndCommit = async () => "later-oid";
+
+		await expect(h.resolver.apply("prBranch", ["a.md"])).rejects.toBeInstanceOf(VaultMirrorExternalChangeError);
+		expect(h.pushes.length).toBeLessThanOrEqual(3);
+		expect(h.prCalls).toHaveLength(1);
 	});
 });
 

@@ -42,6 +42,7 @@
 #include <emscripten.h>
 #include <git2.h>
 #include <git2/status.h>
+#include <git2/sys/errors.h>
 #include <git2/sys/transport.h>
 
 /* ---------------------------------------------------------------------------
@@ -96,10 +97,19 @@ int halyard_status_collect(
 	if (rc < 0) return rc;
 
 	opts.show = GIT_STATUS_SHOW_INDEX_AND_WORKDIR;
+	/* UPDATE_INDEX: an index entry's stat goes stale whenever the file's
+	 * stat changes without its content changing. Checkout records the
+	 * mirror's write time, and the adapter reports its own mtime once the
+	 * file is flushed; entries written from a tree carry no stat at all.
+	 * Each such file is hashed by every status, and without this flag the
+	 * result is never recorded. With it, libgit2 writes the fresh stat into
+	 * the index for entries whose content still matches, and only for those:
+	 * it never stages a modification. */
 	opts.flags = GIT_STATUS_OPT_INCLUDE_UNTRACKED |
 		GIT_STATUS_OPT_RECURSE_UNTRACKED_DIRS |
 		GIT_STATUS_OPT_RENAMES_HEAD_TO_INDEX |
-		GIT_STATUS_OPT_RENAMES_INDEX_TO_WORKDIR;
+		GIT_STATUS_OPT_RENAMES_INDEX_TO_WORKDIR |
+		GIT_STATUS_OPT_UPDATE_INDEX;
 	if (npathspecs > 0) {
 		opts.pathspec.strings = (char **)pathspecs;
 		opts.pathspec.count = (size_t)npathspecs;
@@ -107,6 +117,14 @@ int halyard_status_collect(
 
 	git_status_list *list = NULL;
 	rc = git_status_list_new(&list, repo, &opts);
+	if (rc == GIT_ELOCKED) {
+		/* Refreshing the stat cache writes the index, and someone else holds
+		 * index.lock (a desktop git client, or one that crashed). The cache
+		 * is only an optimization: report status without it, as git does. */
+		git_error_clear();
+		opts.flags &= ~GIT_STATUS_OPT_UPDATE_INDEX;
+		rc = git_status_list_new(&list, repo, &opts);
+	}
 	if (rc < 0) return rc;
 
 	size_t count = git_status_list_entrycount(list);

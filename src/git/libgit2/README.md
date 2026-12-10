@@ -82,7 +82,7 @@ none were predicted in advance, and each is easy to reintroduce.
    directories only as a side effect of writing a file into one, so
    `git_repository_init`'s empty `.git/objects/info` and `.git/objects/pack`
    never reached the adapter. Invisible while a mirror was hydrated once and
-   flushed at teardown; fatal once `getChangedFiles()` began re-hydrating
+   flushed at teardown; fatal once `getChangedFiles()` began re-reading
    before every working-tree scan, with `git_odb_open` failing on the second
    pass.
 
@@ -90,6 +90,14 @@ none were predicted in advance, and each is easy to reintroduce.
    incoming packfile to build its `.idx`. The implementation copies the
    requested byte range into a fresh `Module._malloc`'d buffer, via the
    optional `malloc`/`getHeapU8` fields on `ClassicFsBackendGlobals`.
+
+5. **FS's name cache outlives mirror entries.** Emscripten resolves each path
+   component through `FS.nameTable` and asks the backend only on a miss, so a
+   path the mirror drops (a folder deleted in Obsidian, a failed clone's
+   `.git`) keeps its cached node. For a directory, `mkdir` then fails with
+   EEXIST while `stat` says ENOENT, and libgit2 reports "cannot access
+   component in path" on every later checkout until the engine is rebuilt.
+   `GitEngine` calls `evictStaleFsNodes` after every mirror refresh.
 
 Also load-bearing: `node_ops.getattr`/`mknod` must use real
 `FS.createNode(...)` nodes rather than bare `{ path }` objects, and `mknod`

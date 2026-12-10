@@ -11,6 +11,11 @@ import type {
 export class MockAdapter implements DataAdapterLike {
 	files = new Map<string, Uint8Array>();
 	folders = new Set<string>();
+	/** Per-file mtimes. Like a real filesystem, every write moves a file's
+	 * mtime forward (the first write reports 2000), so a rewrite at the same
+	 * size is still visible in its stat. Tests may set entries directly. */
+	mtimes = new Map<string, number>();
+	private clock = 1999;
 	log: Array<[string, ...unknown[]]> = [];
 
 	private assertParent(path: string): void {
@@ -31,7 +36,7 @@ export class MockAdapter implements DataAdapterLike {
 			return {
 				type: "file",
 				ctime: 1000,
-				mtime: 2000,
+				mtime: this.mtimes.get(path) ?? 2000,
 				size: this.files.get(path)!.byteLength,
 			};
 		}
@@ -68,12 +73,14 @@ export class MockAdapter implements DataAdapterLike {
 		this.log.push(["write", path]);
 		this.assertParent(path);
 		this.files.set(path, new TextEncoder().encode(data));
+		this.mtimes.set(path, ++this.clock);
 	}
 
 	async writeBinary(path: string, data: ArrayBuffer): Promise<void> {
 		this.log.push(["writeBinary", path]);
 		this.assertParent(path);
 		this.files.set(path, new Uint8Array(data));
+		this.mtimes.set(path, ++this.clock);
 	}
 
 	async mkdir(path: string): Promise<void> {
@@ -90,6 +97,7 @@ export class MockAdapter implements DataAdapterLike {
 		if (!this.files.delete(path)) {
 			throw new Error(`File does not exist: ${path}`);
 		}
+		this.mtimes.delete(path);
 	}
 
 	async rmdir(path: string, recursive: boolean): Promise<void> {
@@ -100,7 +108,10 @@ export class MockAdapter implements DataAdapterLike {
 		this.folders.delete(path);
 		if (recursive) {
 			for (const f of [...this.files.keys()]) {
-				if (f.startsWith(`${path}/`)) this.files.delete(f);
+				if (f.startsWith(`${path}/`)) {
+					this.files.delete(f);
+					this.mtimes.delete(f);
+				}
 			}
 			for (const d of [...this.folders]) {
 				if (d.startsWith(`${path}/`)) this.folders.delete(d);

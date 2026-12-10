@@ -130,10 +130,48 @@ pure-JS reimplementation:
   re-hydrating the vault, real costs a settings-tab keystroke must not pay for).
 - **Filesystem:** `libgit2/fs-backend.ts`'s `VaultMirror` mirrors the vault into
   memory and is mounted into the WASM module's classic FS (`Module.FS.mount`).
-  `GitEngine.getChangedFiles()` resets and re-hydrates the mirror from the real
-  adapter before every working-tree scan, so direct Obsidian edits made between sync
-  cycles (which never go through any git operation) are still seen; every mutating
-  method flushes back to the adapter afterwards.
+  `GitEngine.getChangedFiles()` refreshes the mirror from the real adapter before
+  every working-tree scan, so direct Obsidian edits made between sync cycles (which
+  never go through any git operation) are still seen; every mutating method flushes
+  back to the adapter afterwards. The refresh stats every file but re-reads only
+  those whose size, mtime or ctime changed, and always re-reads a file whose mtime
+  was within a few seconds of the previous read (git's "racy clean" rule), so a
+  same-size edit inside one mtime tick is not missed.
+- **Never overwrite an unread edit:** a flush first compares every vault file it
+  would overwrite or delete with the adapter stat recorded when the mirror read it
+  (and with the bytes, when that stat is too recent to trust). If any changed (the
+  user typed during a sync, another app wrote the file), the flush writes nothing,
+  the engine discards the operation's in-memory result, and the sync fails with a
+  "changed while syncing" error. The check is not repeated before each write: a
+  refusal part-way would leave half-written files that the retry paths would
+  mistake for the user's work. Any other failure of a merge, reset or fetch also
+  discards its unflushed result, so a later flush never persists a moved ref
+  without its files. The next sync commits the edit and merges
+  normally, reaching the conflict strategy if it collides.
+  `hardResetToRemote` keeps the same guard unless the caller passes
+  `discardUnsyncedEdits`, which only the explicit "discard local changes" paths do.
+  A case-only rename on a case-insensitive filesystem compares against the old
+  name's record.
+- **Flush order:** objects, then the working tree (deletions before writes), then
+  `.git/index`, then refs and HEAD. A flush that fails part-way (an I/O error)
+  leaves HEAD where it was, so the files already written look like local edits
+  matching the incoming commit, and the next sync commits and merges them cleanly.
+  A merge whose flush fails part-way puts back any remote-managed plugin files it
+  already removed, and a failed first clone removes the partial `.git` so setup can
+  be retried.
+- **Conflict branches while the user keeps typing:** after "push to a branch", the
+  reset to the remote refuses to overwrite an edit made during conflict handling.
+  The resolver commits that edit and pushes it to the same conflict branch, then
+  retries (up to three times), rather than opening a new branch and pull request on
+  every sync.
+- **Index stat cache:** status refreshes the index's cached stats
+  (`GIT_STATUS_OPT_UPDATE_INDEX`), so an idle sync does not re-read every file. If
+  another git client holds `index.lock`, status runs without the refresh, as git
+  does.
+- **FS name cache:** Emscripten resolves paths through its own node cache before
+  asking the backend, so after a refresh drops paths from the mirror,
+  `evictStaleFsNodes` removes their cached nodes. A stale directory node otherwise
+  makes `mkdir` fail with EEXIST while `stat` reports ENOENT.
 - **Network:** a custom libgit2 smart-HTTP subtransport
   (`libgit2/native/transport_shim.c`, registered for both `http`/`https`) dispatches
   every request through `Module.__httpDispatch`, wired to the real `requestUrl` in
@@ -514,7 +552,7 @@ staging remain in the same sync cycle.
 Before a clean fast-forward or three-way merge checkout, `GitEngine` snapshots
 matching local files via `DataAdapter.readBinary()`, including recursive
 directory patterns and their parent folders. It flushes the checkout, restores
-only files that existed in that snapshot, then rehydrates the mirror. This
+only files that existed in that snapshot, then refreshes the mirror. This
 protects binary files, custom `configDir` paths, exact `data.json` files,
 `community-plugins.json`, and plugins absent on the receiving device without
 preserving arbitrary user ignore patterns. A conflicted or failed merge does

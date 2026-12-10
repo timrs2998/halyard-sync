@@ -24,13 +24,20 @@
  * `main.ts`, not rebuilt every sync). Direct Obsidian edits to notes made
  * BETWEEN sync cycles never go through any git operation, so they'd never
  * reach the in-memory mirror on their own. `getChangedFiles()` therefore
- * resets and re-hydrates the mirror from the real adapter immediately before
- * scanning — the "populate" half of the IDBFS-style `syncfs` pattern
- * `fs-backend.ts`'s header comment describes, done once per sync rather than
- * once per engine construction. Every mutating method flushes back to the
- * adapter afterwards (the "persist" half) so Obsidian's normal (non-git)
- * view of the vault sees the result immediately, not just at engine
- * teardown.
+ * refreshes the mirror from the real adapter immediately before scanning —
+ * the "populate" half of the IDBFS-style `syncfs` pattern `fs-backend.ts`'s
+ * header comment describes, done once per sync rather than once per engine
+ * construction. `VaultMirror.refresh()` stats every file but re-reads only
+ * the ones that changed. Every mutating method flushes back to the adapter
+ * afterwards (the "persist" half) so Obsidian's normal (non-git) view of the
+ * vault sees the result immediately, not just at engine teardown.
+ *
+ * A flush refuses to overwrite or delete a vault file that changed on the
+ * adapter after the mirror read it (`VaultMirrorExternalChangeError`): the
+ * git operation was computed from stale content, and carrying it out would
+ * destroy the newer edit. `flush()` below then discards the operation's
+ * unflushed result, the same way a git operation that fails before its
+ * flush is discarded.
  */
 
 import {
@@ -49,6 +56,7 @@ import {
 	VaultMirror,
 	deriveErrnoCodes,
 	describeClassicFsBackend,
+	evictStaleFsNodes,
 	type ClassicFsBackendGlobals,
 	type FsNode,
 } from "./libgit2/fs-backend";
@@ -540,6 +548,9 @@ export interface GitEngineOptions {
 	/** Repo root inside `module`'s mounted classic FS (NOT a vault-relative
 	 * adapter path — see `createGitEngine`'s `REPO_MOUNT_DIR`). */
 	dir: string;
+	/** Drops the FS cache's nodes for paths `mirror` no longer holds; called
+	 * after every refresh. See `fs-backend.ts`'s `evictStaleFsNodes`. */
+	evictStaleFsNodes?: () => void;
 	author: GitAuthor;
 	remote?: string;
 	ignoreGlobs?: string[];
@@ -711,8 +722,54 @@ export class GitEngine {
 		await repo.setConfig("core.filemode", "false");
 	}
 
+	/**
+	 * Runs `fn`, and if it throws, drops whatever it changed in the mirror
+	 * but never flushed. Without this a ref moved before a failed checkout
+	 * would reach the adapter with the next operation's flush (a fetch, say),
+	 * leaving HEAD on a commit the vault's files don't match.
+	 */
+	private async discardingOnFailure<T>(fn: () => Promise<T>): Promise<T> {
+		try {
+			return await fn();
+		} catch (err) {
+			try {
+				await this.discardUnflushed();
+			} catch {
+				// The operation's own error is the one worth reporting.
+			}
+			throw err;
+		}
+	}
+
 	private async flush(): Promise<void> {
-		await this.opts.mirror.flush(this.opts.adapter);
+		try {
+			await this.opts.mirror.flush(this.opts.adapter);
+		} catch (err) {
+			// Refused (VaultMirrorExternalChangeError) or failed part-way. Drop
+			// the operation's unwritten remainder so the mirror matches the
+			// adapter again; otherwise the next flush, of anything, would retry
+			// it and could move HEAD without the files it describes. The flush
+			// order (see VaultMirror.flush) leaves HEAD unmoved in both cases.
+			try {
+				await this.discardUnflushed();
+			} catch {
+				// The flush's own error is the one worth reporting.
+			}
+			throw err;
+		}
+	}
+
+	/** Brings the mirror back to what the adapter holds, discarding any
+	 * unflushed result of a failed or refused git operation. */
+	private async discardUnflushed(): Promise<void> {
+		await this.refreshMirror();
+	}
+
+	/** `VaultMirror.refresh()`, plus dropping FS's cached nodes for paths it
+	 * removed. Every refresh in this class goes through here. */
+	private async refreshMirror(): Promise<void> {
+		await this.opts.mirror.refresh(this.opts.adapter);
+		this.opts.evictStaleFsNodes?.();
 	}
 
 	private libgit2Author(): Libgit2Author {
@@ -751,19 +808,56 @@ export class GitEngine {
 	async clone(options: CloneOptions): Promise<void> {
 		this.assertOpen();
 		const net = this.buildNetworkCallbacks();
-		this.repo = await this.opts.module.clone(
-			{
-				url: options.url,
-				dir: this.opts.dir,
-				ref: options.ref,
-				depth: options.depth ?? 1,
-				singleBranch: options.singleBranch ?? true,
-				remote: this.remote,
-			},
-			net
-		);
-		await this.configureFileMode(this.repo);
-		await this.flush();
+		// Read the vault as it is now, so the flush guard protects edits made
+		// during the clone rather than refusing over ones made before it.
+		await this.refreshMirror();
+		const hadGitDir = await this.opts.adapter.exists(".git");
+		try {
+			this.repo = await this.opts.module.clone(
+				{
+					url: options.url,
+					dir: this.opts.dir,
+					ref: options.ref,
+					depth: options.depth ?? 1,
+					singleBranch: options.singleBranch ?? true,
+					remote: this.remote,
+				},
+				net
+			);
+			await this.configureFileMode(this.repo);
+			await this.flush();
+		} catch (err) {
+			// A clone that fails partway (a dropped connection, a bad token, a
+			// refused flush) leaves a half-built `.git` in the mirror that never
+			// reached the adapter. Left there, a retry on this cached engine
+			// finds its remote already configured and fails with "remote
+			// 'halyard-sync' already exists", while the setup wizard, which
+			// checks the adapter, keeps offering Clone.
+			if (this.repo !== null) {
+				try {
+					await this.repo.close();
+				} catch {
+					// Already unusable; nothing more to release.
+				}
+				this.repo = null;
+			}
+			// A flush that failed part-way may have left a `.git` without HEAD
+			// or config on the adapter, which every later sync, and the setup
+			// wizard, would take for a repository.
+			if (!hadGitDir) {
+				try {
+					if (await this.opts.adapter.exists(".git")) await this.opts.adapter.rmdir(".git", true);
+				} catch {
+					// Best effort; the clone's own error is the one worth reporting.
+				}
+			}
+			try {
+				await this.discardUnflushed();
+			} catch {
+				// The clone's own error is the one worth reporting.
+			}
+			throw err;
+		}
 		await this.syncGitCryptFilter();
 	}
 
@@ -924,9 +1018,14 @@ export class GitEngine {
 
 	async getChangedFilesDetail(additionalIgnorePatterns: readonly string[] = []): Promise<ChangedFilesResult> {
 		const repo = await this.ensureRepo();
-		this.opts.mirror.reset();
-		await this.opts.mirror.hydrateAll(this.opts.adapter);
+		await this.refreshMirror();
 		const entries = await repo.status();
+		// Status also records fresh stats for files whose content still
+		// matches the index (GIT_STATUS_OPT_UPDATE_INDEX in
+		// halyard_status_collect), so the next status can skip hashing them.
+		// That index write lives only in the mirror until flushed, and the
+		// next refresh would discard it as unflushed work.
+		await this.flush();
 		const managedPolicy = await this.readTextFile(".gitignore");
 		const managedPatterns = managedPolicy === null
 			? []
@@ -1043,8 +1142,7 @@ export class GitEngine {
 		// general stageAndCommit path after unstagePath() would re-hydrate from
 		// the adapter and restore the pre-removal .git/index, losing index-only
 		// removals before commit.
-		this.opts.mirror.reset();
-		await this.opts.mirror.hydrateAll(this.opts.adapter);
+		await this.refreshMirror();
 		if (gitignoreChanged) await repo.stagePath(".gitignore");
 
 		// Local enumeration covers unchanged package files. Status contributes
@@ -1075,8 +1173,10 @@ export class GitEngine {
 	async fetch(branch?: string): Promise<void> {
 		const repo = await this.ensureRepo();
 		const net = this.buildNetworkCallbacks();
-		await repo.fetch(this.remote, branch, net);
-		await this.flush();
+		await this.discardingOnFailure(async () => {
+			await repo.fetch(this.remote, branch, net);
+			await this.flush();
+		});
 	}
 
 	/**
@@ -1214,7 +1314,18 @@ export class GitEngine {
 	}
 
 	/** Restore a snapshot after checkout, rebuilding parents before bytes. */
-	private async restorePluginPolicySnapshot(snapshot: PluginPolicySnapshot): Promise<void> {
+	/** Writes the snapshot back. With `only`, writes just those of its files
+	 * and leaves directories alone: a flush never removes directories. */
+	private async restorePluginPolicySnapshot(
+		snapshot: PluginPolicySnapshot,
+		only?: ReadonlySet<string>
+	): Promise<void> {
+		if (only !== undefined) {
+			snapshot = {
+				directories: new Set(),
+				files: new Map([...snapshot.files].filter(([path]) => only.has(path))),
+			};
+		}
 		const directories = [...snapshot.directories].sort(
 			(a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b)
 		);
@@ -1267,21 +1378,31 @@ export class GitEngine {
 		}
 		const policyPatterns = await this.remoteManagedPluginPolicyPatterns(branch);
 		const snapshot = await this.snapshotPluginPolicyFiles(policyPatterns);
-		const outcome = await repo.merge(
-			branch,
-			`refs/remotes/${this.remote}/${branch}`,
-			this.libgit2Author(),
-			{ favor: this.opts.autoMergeOverlappingEdits ? "union" : "normal" }
+		const outcome = await this.discardingOnFailure(() =>
+			repo.merge(
+				branch,
+				`refs/remotes/${this.remote}/${branch}`,
+				this.libgit2Author(),
+				{ favor: this.opts.autoMergeOverlappingEdits ? "union" : "normal" }
+			)
 		);
 		switch (outcome.kind) {
 			case "uptodate":
 				return outcome;
 			case "fastforward":
 			case "merged":
-				await this.flush();
+				try {
+					await this.flush();
+				} catch (err) {
+					// A flush refused or failed part-way may already have deleted
+					// or overwritten local files the snapshot protects. Put those
+					// back; the rest of the partial checkout is safe to leave (see
+					// VaultMirror.flush).
+					await this.restorePluginPolicySnapshot(snapshot, this.opts.mirror.lastFlushTouched());
+					throw err;
+				}
 				await this.restorePluginPolicySnapshot(snapshot);
-				this.opts.mirror.reset();
-				await this.opts.mirror.hydrateAll(this.opts.adapter);
+				await this.refreshMirror();
 				return outcome;
 			case "conflict":
 				return { kind: "conflict", files: outcome.paths };
@@ -1416,18 +1537,29 @@ export class GitEngine {
 	 * Point the local branch at the remote-tracking oid and force-checkout,
 	 * discarding local commits and working-tree changes. Returns the oid the
 	 * branch now points at.
+	 *
+	 * By default this discards only what the mirror last read. A vault edit
+	 * made since then makes the flush refuse, so work that was never
+	 * committed or pushed anywhere is not lost (the conflict-branch strategy
+	 * relies on that: it pushes what the sync committed, then resets).
+	 * `discardUnsyncedEdits` re-reads the vault first, so those edits are
+	 * discarded too; pass it only when the user asked to throw away local
+	 * changes.
 	 */
-	async hardResetToRemote(branch: string): Promise<string> {
+	async hardResetToRemote(branch: string, opts: { discardUnsyncedEdits?: boolean } = {}): Promise<string> {
 		const repo = await this.ensureRepo();
+		if (opts.discardUnsyncedEdits === true) await this.refreshMirror();
 		const oid = await this.remoteTrackingRef(branch);
 		if (oid === null) {
 			throw new Error(
 				`No remote-tracking ref for '${branch}' — fetch before resetting`
 			);
 		}
-		await repo.writeRef(`refs/heads/${branch}`, oid, { force: true });
-		await repo.checkout(`refs/heads/${branch}`, { force: true });
-		await this.flush();
+		await this.discardingOnFailure(async () => {
+			await repo.writeRef(`refs/heads/${branch}`, oid, { force: true });
+			await repo.checkout(`refs/heads/${branch}`, { force: true });
+			await this.flush();
+		});
 		return oid;
 	}
 
@@ -1583,7 +1715,8 @@ export async function createGitEngine(options: CreateGitEngineOptions): Promise<
 	};
 	const backend = describeClassicFsBackend(mirror, globals);
 	Module.FS.mkdir(REPO_MOUNT_DIR);
-	Module.FS.mount(backend, {}, REPO_MOUNT_DIR);
+	const mountRoot = Module.FS.mount(backend, {}, REPO_MOUNT_DIR) as FsNode;
+	const mount = mountRoot.mount;
 
 	const module = await options.wrapModule(rawModule, options.requestUrl);
 
@@ -1592,6 +1725,9 @@ export async function createGitEngine(options: CreateGitEngineOptions): Promise<
 		mirror,
 		adapter: options.adapter,
 		dir: REPO_MOUNT_DIR,
+		evictStaleFsNodes: () => {
+			evictStaleFsNodes(Module.FS, mirror, mount);
+		},
 		author: options.author,
 		remote: options.remote,
 		ignoreGlobs: options.ignoreGlobs,

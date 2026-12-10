@@ -193,12 +193,16 @@ export default class HalyardSyncPlugin extends Plugin {
 			engine: {
 				push: async (options) => (await this.getEngine()).push(options),
 				fetch: async (branch) => (await this.getEngine()).fetch(branch),
-				hardResetToRemote: async (branch) => (await this.getEngine()).hardResetToRemote(branch),
+				hardResetToRemote: async (branch, opts) => (await this.getEngine()).hardResetToRemote(branch, opts),
+				stageAndCommit: async (message, patterns) => (await this.getEngine()).stageAndCommit(message, patterns),
+				remoteManagedPluginPolicyPatterns: async (branch) =>
+					(await this.getEngine()).remoteManagedPluginPolicyPatterns(branch),
 			},
 			provider: () => this.getProvider(),
 			getToken: () => this.getToken(),
 			branch: () => this.settings.branch,
 			deviceName: () => this.settings.deviceName,
+			platform: this.isMobile ? "mobile" : "desktop",
 			repoPath: () => {
 				try {
 					return normalizeRemoteUrl(this.settings.remoteUrl).repoPath;
@@ -1452,7 +1456,7 @@ export default class HalyardSyncPlugin extends Plugin {
 		await this.engineLock.run(async () => {
 			const engine = await this.getEngine();
 			await engine.fetch(this.settings.branch);
-			await engine.hardResetToRemote(this.settings.branch);
+			await engine.hardResetToRemote(this.settings.branch, { discardUnsyncedEdits: true });
 		});
 		new Notice("Halyard Sync: local changes discarded");
 	}
